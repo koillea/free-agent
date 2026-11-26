@@ -1,0 +1,122 @@
+{
+  "_doc": "built-in tool recipes. add your own in a file with the same format and point AGENT_TOOL_REGISTRY at it (yours override these). placeholders: {os} linux|darwin|windows, {os_alt} linux|darwin|win32, {arch} x64|arm64, {arch_alt} x86_64|aarch64, {root} the tool's install dir. env paths may use * globs.",
+  "tools": [
+    {
+      "name": "oss-cad-suite",
+      "description": "yosys, iverilog, verilator, nextpnr, symbiyosys, gtkwave, ghdl in one bundle",
+      "provides": ["yosys", "iverilog", "vvp", "verilator", "verilator_bin", "nextpnr-ice40", "nextpnr-ecp5", "sby", "gtkwave", "ghdl", "iceprog", "ecppack"],
+      "check": "yosys -V",
+      "install": [
+        {"github_release": "YosysHQ/oss-cad-suite-build",
+         "asset": {"linux-x64": "^oss-cad-suite-linux-x64-\\d+\\.tgz$",
+                   "linux-arm64": "^oss-cad-suite-linux-arm64-\\d+\\.tgz$",
+                   "darwin-arm64": "^oss-cad-suite-darwin-arm64-\\d+\\.tgz$",
+                   "darwin-x64": "^oss-cad-suite-darwin-x64-\\d+\\.tgz$",
+                   "windows-x64": "^oss-cad-suite-windows-x64-\\d+\\.zip$"}}
+      ],
+      "env": {"PATH": ["{root}/oss-cad-suite/bin"]},
+      "platforms": {
+        "darwin": {"post": ["xattr -dr com.apple.quarantine {root}"]},
+        "windows": {"env": {"PATH": ["{root}/oss-cad-suite/bin", "{root}/oss-cad-suite/lib"]}}
+      }
+    },
+    {
+      "name": "iverilog",
+      "description": "icarus verilog simulator (lighter than oss-cad-suite)",
+      "provides": ["iverilog", "vvp"],
+      "install": [{"system": {"apt": "iverilog", "brew": "icarus-verilog", "dnf": "iverilog", "pacman": "iverilog", "choco": "iverilog"}}]
+    },
+    {
+      "name": "verilator",
+      "provides": ["verilator"],
+      "check": "verilator --version",
+      "install": [{"system": {"apt": "verilator", "brew": "verilator", "dnf": "verilator", "pacman": "verilator"}}]
+    },
+    {
+      "name": "gtkwave",
+      "provides": ["gtkwave"],
+      "install": [{"system": {"apt": "gtkwave", "brew": "gtkwave", "dnf": "gtkwave", "pacman": "gtkwave", "choco": "gtkwave"}}]
+    },
+    {
+      "name": "ghdl",
+      "description": "vhdl simulator",
+      "provides": ["ghdl"],
+      "check": "ghdl --version",
+      "install": [{"system": {"apt": "ghdl", "brew": "ghdl", "pacman": "ghdl"}}]
+    },
+    {
+      "name": "ngspice",
+      "description": "spice circuit simulator",
+      "provides": ["ngspice"],
+      "install": [{"system": {"apt": "ngspice", "brew": "ngspice", "dnf": "ngspice", "pacman": "ngspice", "choco": "ngspice"}}]
+    },
+    {
+      "name": "build-tools",
+      "description": "c/c++ compiler + make",
+      "provides": ["gcc", "g++", "make"],
+      "install": [{"system": {"apt": "build-essential", "brew": "gcc", "dnf": "gcc-c++", "pacman": "base-devel", "choco": "mingw"}}]
+    },
+    {
+      "name": "cmake",
+      "provides": ["cmake"],
+      "check": "cmake --version",
+      "install": [{"system": {"apt": "cmake", "brew": "cmake", "dnf": "cmake", "pacman": "cmake", "winget": "Kitware.CMake"}}, {"pip": "cmake"}]
+    },
+    {
+      "name": "riscv-none-elf-gcc",
+      "description": "risc-v bare-metal gcc toolchain (xpack build)",
+      "provides": ["riscv-none-elf-gcc", "riscv-none-elf-objdump", "riscv-none-elf-as"],
+      "check": "riscv-none-elf-gcc --version",
+      "install": [{"github_release": "xpack-dev-tools/riscv-none-elf-gcc-xpack",
+                   "asset": "^xpack-riscv-none-elf-gcc-.*-{os_alt}-{arch}\\.(tar\\.gz|zip)$"}],
+      "env": {"PATH": ["{root}/xpack-riscv-none-elf-gcc-*/bin"]}
+    },
+    {
+      "name": "arm-none-eabi-gcc",
+      "description": "arm cortex-m bare-metal gcc toolchain (xpack build)",
+      "provides": ["arm-none-eabi-gcc", "arm-none-eabi-objdump"],
+      "check": "arm-none-eabi-gcc --version",
+      "install": [{"github_release": "xpack-dev-tools/arm-none-eabi-gcc-xpack",
+                   "asset": "^xpack-arm-none-eabi-gcc-.*-{os_alt}-{arch}\\.(tar\\.gz|zip)$"}],
+      "env": {"PATH": ["{root}/xpack-arm-none-eabi-gcc-*/bin"]}
+    },
+    {
+      "name": "platformio",
+      "description": "embedded/iot build system (arduino, esp32, stm32, ...)",
+      "provides": ["pio"],
+      "import": "platformio",
+      "install": [{"pip": "platformio"}],
+      "env": {"PATH": ["{root}/../_pip/bin"]}
+    },
+    {
+      "name": "nodejs",
+      "provides": ["node", "npm", "npx"],
+      "check": "node --version",
+      "install": [{"system": {"apt": "nodejs", "brew": "node", "dnf": "nodejs", "pacman": "nodejs", "winget": "OpenJS.NodeJS.LTS", "choco": "nodejs-lts"}}]
+    },
+    {
+      "name": "jdk",
+      "provides": ["javac", "java"],
+      "check": "javac -version",
+      "install": [{"system": {"apt": "default-jdk", "brew": "openjdk", "dnf": "java-latest-openjdk-devel", "pacman": "jdk-openjdk", "winget": "EclipseAdoptium.Temurin.21.JDK"}}]
+    },
+    {
+      "name": "go",
+      "provides": ["go"],
+      "check": "go version",
+      "install": [{"system": {"apt": "golang", "brew": "go", "dnf": "golang", "pacman": "go", "winget": "GoLang.Go"}}]
+    },
+    {
+      "name": "rust",
+      "provides": ["rustc", "cargo"],
+      "check": "cargo --version",
+      "install": [{"system": {"apt": "cargo", "brew": "rust", "dnf": "cargo", "pacman": "rust", "winget": "Rustlang.Rustup"}}]
+    },
+    {
+      "name": "pytest",
+      "provides": [],
+      "import": "pytest",
+      "install": [{"pip": "pytest"}]
+    }
+  ]
+}
