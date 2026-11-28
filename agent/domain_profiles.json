@@ -1,0 +1,121 @@
+{
+  "_doc": "domain profiles. each one adds rules, rubric criteria, style, default tools and verify hints for its field, and can tighten Config. add your own in a file with the same format and point AGENT_DOMAIN_PROFILES at it (yours override these). keywords drive free auto-detection.",
+  "profiles": [
+    {
+      "name": "general",
+      "description": "Default for anything that matches no other profile.",
+      "keywords": [],
+      "rules": ["State any assumption you had to make."],
+      "rubric": [],
+      "style": [],
+      "tools": [],
+      "verify_hints": [],
+      "search_hints": [],
+      "config": {}
+    },
+    {
+      "name": "software",
+      "description": "Applications, scripts, libraries, algorithms.",
+      "keywords": ["python", "c++", "cpp", "java", "javascript", "typescript", "rust", "golang", "script", "function", "class", "api", "library", "algorithm", "unit test", "bug", "refactor", "cli", "backend", "frontend", "database", "sql", "xv6", "kernel"],
+      "rules": ["Handle invalid input and edge cases explicitly.", "Include tests that cover normal, edge and error cases.", "No hard-coded secrets, paths or credentials."],
+      "rubric": [{"criterion": "tests exist and pass", "weight": 20, "how_to_check": "verify runs pass; edge cases covered"}],
+      "style": ["Follow the language's standard conventions and formatter.", "Keep functions small with clear names."],
+      "tools": ["pytest"],
+      "verify_hints": ["python -m pytest -q", "g++ -std=c++17 -Wall -Werror -o app main.cpp"],
+      "search_hints": ["official language and library documentation"],
+      "config": {}
+    },
+    {
+      "name": "digital-hardware",
+      "description": "Verilog/SystemVerilog/VHDL, RTL, FPGA, processor and datapath design.",
+      "keywords": ["verilog", "systemverilog", "vhdl", "rtl", "fpga", "asic", "testbench", "synthesis", "synthesizable", "yosys", "iverilog", "verilator", "flip-flop", "alu", "datapath", "risc-v", "riscv", "mips", "pipeline register", "multicycle", "single-cycle", "fsm", "oss cad suite", "oss-cad-suite"],
+      "rules": ["RTL must be synthesizable: no # delays, initial blocks or $display in design modules, only in testbenches.", "No inferred latches: every combinational block assigns every output on every path (use defaults or full case).", "Every module has a self-checking testbench that prints PASS or FAIL and ends with $finish.", "Reset behaviour is defined for every register."],
+      "rubric": [{"criterion": "synthesizable, latch-free rtl", "weight": 20, "how_to_check": "no delays/initial in rtl; complete assignments; yosys synth passes"},
+                 {"criterion": "self-checking testbench passes", "weight": 20, "how_to_check": "simulation prints PASS and covers corner cases"}],
+      "style": ["Non-blocking (<=) in sequential always blocks, blocking (=) in combinational ones.", "One module per file, file named after the module."],
+      "tools": ["oss-cad-suite"],
+      "verify_hints": ["iverilog -g2012 -o sim tb.v top.v", "vvp sim", "yosys -q -p \"read_verilog top.v; synth -top top\""],
+      "search_hints": ["IEEE 1364/1800 standard behaviour", "yosys and icarus verilog documentation"],
+      "config": {}
+    },
+    {
+      "name": "embedded-iot",
+      "description": "Microcontrollers, sensors, Arduino/ESP32/Raspberry Pi, MQTT, firmware.",
+      "keywords": ["arduino", "esp32", "esp8266", "stm32", "raspberry pi", "microcontroller", "firmware", "sensor", "gpio", "i2c", "spi", "uart", "mqtt", "iot", "embedded", "platformio", "bare-metal", "interrupt"],
+      "rules": ["State the target board, pin assignments and voltage levels.", "No blocking delays in loops that must stay responsive; prefer timers or millis().", "Check every sensor/peripheral return value and handle disconnects.", "Never hard-code wifi passwords or broker credentials; use a config header."],
+      "rubric": [{"criterion": "compiles for the target board", "weight": 20, "how_to_check": "platformio/compiler build passes"},
+                 {"criterion": "pins, timing and power stated", "weight": 10, "how_to_check": "pin map and voltage levels documented"}],
+      "style": ["Group configuration constants at the top of the file."],
+      "tools": ["platformio"],
+      "verify_hints": ["pio run"],
+      "search_hints": ["board datasheet and pinout", "sensor datasheet"],
+      "config": {}
+    },
+    {
+      "name": "electrical-circuits",
+      "description": "Analog/digital circuits, power, filters, SPICE simulation.",
+      "keywords": ["circuit", "resistor", "capacitor", "inductor", "op-amp", "opamp", "transistor", "mosfet", "bjt", "diode", "voltage", "current", "filter", "spice", "ngspice", "kirchhoff", "power supply", "pcb", "schematic", "impedance"],
+      "rules": ["Every quantity carries SI units; show the formula before substituting numbers.", "Check component ratings (voltage, current, power) against the operating point.", "Use standard (E12/E24) component values and say when you round."],
+      "rubric": [{"criterion": "calculations correct with units", "weight": 25, "how_to_check": "recompute each value; units consistent"}],
+      "style": ["Label every node in netlists and diagrams."],
+      "tools": ["ngspice"],
+      "verify_hints": ["ngspice -b circuit.cir"],
+      "units": ["V", "A", "Ω", "W", "F", "H", "Hz"],
+      "search_hints": ["component datasheets", "application notes"],
+      "config": {}
+    },
+    {
+      "name": "mechanical",
+      "description": "Mechanical design, stress, thermal, fluids, mechanisms.",
+      "keywords": ["stress", "strain", "torque", "beam", "shaft", "bearing", "gear", "fatigue", "thermal", "heat transfer", "fluid", "pump", "pressure vessel", "tolerance", "cad", "solidworks", "fea", "factor of safety"],
+      "rules": ["Every quantity carries units; keep one unit system throughout.", "State load cases, material properties and their source.", "Report a factor of safety for every failure mode checked.", "Note that results must be reviewed by a qualified engineer before use."],
+      "rubric": [{"criterion": "calculations correct with units", "weight": 25, "how_to_check": "recompute; units consistent"},
+                 {"criterion": "assumptions and safety factors stated", "weight": 15, "how_to_check": "load cases, materials, fos listed"}],
+      "style": [],
+      "tools": [],
+      "verify_hints": [],
+      "units": ["N", "Pa", "MPa", "N·m", "mm", "K", "W"],
+      "search_hints": ["engineering handbooks and standards (ASME, ISO)"],
+      "config": {"target_score": 90, "grader_votes": 5}
+    },
+    {
+      "name": "civil-structural",
+      "description": "Structural, geotechnical, transportation and building design.",
+      "keywords": ["structural", "concrete", "steel beam", "rebar", "foundation", "load combination", "building code", "aci", "aisc", "asce 7", "deflection", "column", "truss", "geotechnical", "retaining wall"],
+      "rules": ["Cite the code and clause for every check (e.g. ASCE 7, ACI 318, AISC 360).", "Show load combinations and governing case.", "Every quantity carries units.", "Results are preliminary and must be checked and stamped by a licensed engineer."],
+      "rubric": [{"criterion": "code checks cited and correct", "weight": 25, "how_to_check": "each check names clause; numbers recomputed"},
+                 {"criterion": "assumptions and limits stated", "weight": 15, "how_to_check": "loads, materials, governing case"}],
+      "style": [],
+      "tools": [],
+      "verify_hints": [],
+      "units": ["kN", "kPa", "MPa", "m", "mm"],
+      "search_hints": ["building codes and design standards"],
+      "config": {"target_score": 90, "grader_votes": 5}
+    },
+    {
+      "name": "data-ml",
+      "description": "Data analysis, statistics, machine learning.",
+      "keywords": ["dataset", "pandas", "numpy", "regression", "classification", "neural network", "training", "model accuracy", "statistics", "csv", "machine learning", "deep learning", "pytorch", "tensorflow", "scikit", "sklearn", "plot"],
+      "rules": ["Split data before any fitting; never evaluate on training data.", "Report metrics with the baseline they beat.", "Set random seeds so results reproduce.", "State dataset size, source and any cleaning done."],
+      "rubric": [{"criterion": "sound evaluation (no leakage, baseline)", "weight": 20, "how_to_check": "train/test split; baseline reported"}],
+      "style": [],
+      "tools": ["pip:numpy", "pip:pandas", "pytest"],
+      "verify_hints": ["python -m pytest -q"],
+      "search_hints": ["library documentation", "papers for the method used"],
+      "config": {}
+    },
+    {
+      "name": "technical-writing",
+      "description": "Reports, lab reports, documentation, specs, essays.",
+      "keywords": ["report", "lab report", "essay", "documentation", "readme", "spec", "proposal", "memo", "abstract", "write-up", "summary", "manual", "usability"],
+      "rules": ["Every factual claim is supported by a cited source or by the provided material.", "Lab reports use: objective, background, procedure, results, analysis, conclusion.", "Define acronyms on first use.", "Match the audience the task names."],
+      "rubric": [{"criterion": "claims supported and cited", "weight": 20, "how_to_check": "each claim traces to a source"},
+                 {"criterion": "structure fits the document type", "weight": 15, "how_to_check": "required sections present, logical order"}],
+      "style": ["Short paragraphs, active voice, plain words."],
+      "tools": [],
+      "verify_hints": [],
+      "search_hints": ["primary sources and official documentation"],
+      "config": {}
+    }
+  ]
+}

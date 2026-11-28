@@ -3,7 +3,15 @@
 Free to run: local models through Ollama (or any free OpenAI-compatible endpoint), free web search, free tool downloads. The core needs only the Python standard library.
 
 ```
-task (+ optional docs folder, chat context, output format)
+task (+ optional docs folder, chat context, output format, domain, mode)
+ │
+ ▼  MODE  modes.py  ─ answer: 1 call, reply in chat, stop here
+ │                    quick: no web, 1 vote, ≤2 candidates, md output
+ │                    full: everything below (always for engineering domains)
+ │
+ ▼  STAGE 0  domains.py  ─ pick a domain profile from task keywords (free) or --domain;
+ │                          its rules, rubric, style, tools, units and config overrides
+ │                          are read by every stage below
  │
  ▼  STAGE 1  research.py  ─ plan only, no deliverable is written
  │   1. local RAG     BM25 over your docs (lab handouts, specs, code)        free
@@ -19,7 +27,9 @@ task (+ optional docs folder, chat context, output format)
  │   loop:
  │     candidate  = worker model implements design (revisions send only changed files)
  │     checks     = syntax checks + verify commands run in a temp sandbox    free
- │     score      = grader rubric score − 5 per failed check (max −40)
+ │     score      = majority-vote rubric score − 5 per failed check (max −40)
+│                  (N grader votes, varied role/rubric order/temperature;
+│                   median per criterion; skip vote 3 if votes 1+2 agree)
  │     if score ≥ best + min_gain → keep (new best)
  │          if best ≥ target_score → STOP (up to standard)
  │     else → trash it, redesign the steps (rubric unchanged)
@@ -41,10 +51,12 @@ task (+ optional docs folder, chat context, output format)
 | File | Role |
 |---|---|
 | `pipeline.py` | `Agent.run()`, the only thing a UI calls |
+| `modes.py` | Picks answer / quick / full per task |
 | `research.py` | Stage 1: RAG, design, rubric, tool list |
 | `generate.py` | Stage 2: candidates, scoring, trash/redesign, stopping |
 | `finalize.py` | Stage 3: second screening and packaging |
 | `tools.py` | General tool configuration protocol, sandboxed verify runs |
+| `domains.py` / `domain_profiles.json` | Domain profiles: field rules, forced rubric criteria, config overrides |
 | `tool_registry.json` | Built-in tool recipes (OSS CAD Suite, iverilog, RISC-V gcc, ...) |
 | `core.py` | Config, token budget, free LLM adapters, parsing, static checks |
 
@@ -123,6 +135,7 @@ Every tool is one **ToolSpec**, processed the same way:
 | `target_score` | 85 | "Up to standard" stop line |
 | `min_gain` | 2 | A candidate must beat the best by this much to be kept |
 | `patience` | 2 | Trashed candidates in a row before early stop |
+| `grader_votes` / `vote_agree` | 3 / 5 | Majority-vote grading; skip remaining votes when the first two agree |
 | `max_candidates` | 5 | Hard cap on candidates |
 | `max_total_tokens` / `max_runtime_s` | 250k / 1800 s | Budget; `finalize_reserve` keeps 15% for stage 3 |
 | `web_results` / `fetch_pages` | 5 / 3 | Research breadth (0 = offline) |

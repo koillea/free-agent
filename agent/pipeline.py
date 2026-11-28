@@ -9,15 +9,19 @@ pipeline.py - the one entry point a chat ui needs.
     ui.attach(res.package_path)                        # zip / folder / md
 
 stages: research (plan + rubric + tools) -> generate (candidates vs rubric) -> finalize (screen + package)
+modes (modes.py): answer (1 call, chat reply) | quick (light pipeline) | full. auto-picked per task.
 """
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, field
 
 from .core import LLM, Budget, Config, Emit, OllamaLLM, noop_emit
+from .domains import apply_config, resolve_domain
 from .finalize import run_finalize
 from .generate import run_generate
+from .modes import ANSWER_SYS, apply_quick, choose_mode
 from .research import run_research
 from .tools import Approve, _approve_all, ensure_models
 
@@ -27,6 +31,8 @@ class AgentResult:
     ok: bool
     package_path: str = ""
     score: float = 0.0
+    domain: str = ""
+    mode: str = ""
     stop_reason: str = ""
     files: list = field(default_factory=list)
     usage: dict = field(default_factory=dict)
@@ -45,36 +51,53 @@ class Agent:
         self.approve = approve or _approve_all     # swap for a ui confirm dialog
         self.ollama_host = ollama_host
 
-    def run(self, task: str, docs_dir: str | None = None, output_format: str = "zip",
-            out_dir: str = "agent_output", context: str = "",
-            on_event: Emit | None = None) -> AgentResult:
+    def run(self, task: str, docs_dir: str | None = None, output_format: str | None = None,
+            out_dir: str = "agent_output", context: str = "", domain: str | None = None,
+            mode: str = "auto", on_event: Emit | None = None) -> AgentResult:
         emit = on_event or noop_emit
-        budget = Budget(self.cfg)
+        cfg = copy.deepcopy(self.cfg)  # profile overrides apply to this run only
+        budget = Budget(cfg)
         try:
+            profile = resolve_domain(domain, task)
+            changed = apply_config(profile, cfg)
+            emit("domain", f"{profile.name}" + (f" (config: {', '.join(changed)})" if changed else ""))
+            mode, why = choose_mode(task, profile, docs_dir, mode)
+            emit("mode", f"{mode} ({why})" + (f": {', '.join(apply_quick(cfg))}" if mode == "quick" else ""))
+
             if isinstance(self.llm, OllamaLLM):
-                models = [self.cfg.research_model, self.cfg.design_model, self.cfg.worker_model,
-                          self.cfg.grader_model, self.cfg.review_model]
+                models = ([cfg.worker_model] if mode == "answer" else
+                          [cfg.research_model, cfg.design_model, cfg.worker_model,
+                           cfg.grader_model, cfg.review_model])
                 st = ensure_models(models, self.ollama_host, self.approve, emit)
                 bad = {m: s for m, s in st.items() if s.startswith("failed")}
                 if bad:
                     raise RuntimeError(f"models unavailable: {bad}")
 
+            if mode == "answer":
+                prompt = (f"EARLIER CONVERSATION:\n{context}\n\n" if context else "") + f"QUESTION:\n{task}"
+                text = self.llm.complete(budget, cfg.worker_model, ANSWER_SYS, prompt, 1200,
+                                         stage="answer").text.strip()
+                return AgentResult(bool(text), "", 0.0, profile.name, "answer", "answered directly",
+                                   [], budget.summary(), message=text or "**No answer was produced.**")
+
+            output_format = output_format or ("md" if mode == "quick" else "zip")
             emit("stage", "1/3 research + design")
-            design = run_research(task, self.llm, self.cfg, budget, docs_dir, context, emit, self.approve)
+            design = run_research(task, self.llm, cfg, budget, docs_dir, context, emit,
+                                  self.approve, profile)
 
             emit("stage", "2/3 generate")
-            gen = run_generate(design, self.llm, self.cfg, budget, emit)
+            gen = run_generate(design, self.llm, cfg, budget, emit)
 
             emit("stage", "3/3 finalize")
-            path, files = run_finalize(gen, self.llm, self.cfg, budget, output_format, out_dir, emit)
+            path, files = run_finalize(gen, self.llm, cfg, budget, output_format, out_dir, emit)
 
             score = gen.best.score if gen.best else 0.0
-            msg = (f"**Done** - score {score:.0f}/100 ({gen.stop_reason}).\n\n"
+            msg = (f"**Done** - score {score:.0f}/100 ({gen.stop_reason}). Domain: {profile.name}.\n\n"
                    f"Files: {', '.join(files) or 'none'}\n\n"
-                   f"Package: `{path}` (includes REPORT.md with plan, rubric, checks and sources)\n\n"
+                   f"Package: `{path}` (includes a report with plan, rubric, checks and sources)\n\n"
                    f"Usage: {budget.summary()['tokens']:,} tokens, {budget.summary()['seconds']}s")
-            return AgentResult(bool(files), path, score, gen.stop_reason, list(files),
-                               budget.summary(), message=msg)
+            return AgentResult(bool(files), path, score, profile.name, mode, gen.stop_reason,
+                               list(files), budget.summary(), message=msg)
         except Exception as e:
             emit("error", str(e))
             return AgentResult(False, usage=budget.summary(), error=str(e),

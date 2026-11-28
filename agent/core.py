@@ -39,6 +39,8 @@ class Config:
     min_gain: float = 2.0            # a candidate must beat the best by this much
     max_candidates: int = 5
     patience: int = 2                # consecutive trashed candidates before early stop
+    grader_votes: int = 3            # independent grader calls per candidate (median wins)
+    vote_agree: float = 5.0          # if the first 2 votes are this close, skip the rest
 
     # limits (free != unlimited: these cap runtime and free-tier rate limits)
     max_total_tokens: int = 250_000
@@ -86,7 +88,8 @@ class Reply:
 
 class LLM(Protocol):
     def complete(self, budget: Budget, model: str, system: str, prompt: str,
-                 max_tokens: int, json_mode: bool = False, stage: str = "") -> Reply: ...
+                 max_tokens: int, json_mode: bool = False, stage: str = "",
+                 temperature: float | None = None) -> Reply: ...
 
 
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
@@ -109,7 +112,9 @@ class OllamaLLM:
         self.cfg = cfg or Config()
         self.timeout = timeout
 
-    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage=""):
+    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage="",
+                 temperature=None):
+        temp = temperature if temperature is not None else (0.2 if json_mode else 0.4)
         payload = {
             "model": model,
             "messages": [{"role": "system", "content": system},
@@ -117,7 +122,7 @@ class OllamaLLM:
             "stream": False,
             "think": self.cfg.think,
             "options": {"num_ctx": self.cfg.num_ctx, "num_predict": max_tokens,
-                        "temperature": 0.2 if json_mode else 0.4},
+                        "temperature": temp},
         }
         if json_mode:
             payload["format"] = "json"
@@ -137,9 +142,10 @@ class OpenAICompatLLM:
         self.api_key = api_key
         self.timeout = timeout
 
-    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage=""):
-        payload = {"model": model, "max_tokens": max_tokens,
-                   "temperature": 0.2 if json_mode else 0.4,
+    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage="",
+                 temperature=None):
+        temp = temperature if temperature is not None else (0.2 if json_mode else 0.4)
+        payload = {"model": model, "max_tokens": max_tokens, "temperature": temp,
                    "messages": [{"role": "system", "content": system},
                                 {"role": "user", "content": prompt}]}
         if json_mode:
@@ -156,13 +162,18 @@ class OpenAICompatLLM:
 class FakeLLM:
     """offline stand-in: lets you wire up a ui and test the pipeline instantly."""
 
-    def __init__(self, grade_sequence=(62, 58, 91)):
-        self.grades = list(grade_sequence)
-        self.n_grade = 0
+    def __init__(self, grade_sequence=(62, 58, 91), jitter=(0, 10, -1, 1, 0)):
+        self.grades = list(grade_sequence)   # base score per candidate
+        self.jitter = list(jitter)           # per-vote noise, exercises the median
+        self.n_gen = 0
+        self.n_vote = 0
 
-    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage=""):
+    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage="",
+                 temperature=None):
         budget.add(model, {"in": len(system + prompt) // 4, "out": 50}, stage)
         role = system.split("\n", 1)[0]
+        if "answerer" in role:
+            return Reply("20% of 80 is 16.")
         if "researcher" in role:
             return Reply("NOTES:\n- fake note about the domain [1]\n- common pitfall: off-by-one [2]")
         if "redesigner" in role:
@@ -181,12 +192,15 @@ class FakeLLM:
                            {"criterion": "clear", "weight": 20, "how_to_check": "readable"}],
             }))
         if "generator" in role:
+            self.n_gen += 1
+            self.n_vote = 0
             return Reply("=== FILE: main.py ===\nprint('hello wrold')\n=== END ===\n"
                          "=== FILE: NOTES.md ===\n# notes\nsimple demo.\n=== END ===")
         if "grader" in role:
-            g = self.grades[min(self.n_grade, len(self.grades) - 1)]
-            self.n_grade += 1
-            s = round(g / 10)
+            base = self.grades[min(self.n_gen, len(self.grades)) - 1]
+            g = base + self.jitter[self.n_vote % len(self.jitter)]
+            self.n_vote += 1
+            s = max(0, min(10, round(g / 10)))
             return Reply(json.dumps({
                 "scores": [{"criterion": c, "score": s, "issue": "" if s >= 9 else "needs work"}
                            for c in ("correct", "complete", "clear")],

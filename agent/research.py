@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core import LLM, Budget, Config, Emit, extract_json, noop_emit
+from .domains import DomainProfile
 from .tools import Approve, ToolEnv, _approve_all, ensure_tools, registry_names
 
 TEXT_EXT = {".txt", ".md", ".rst", ".py", ".c", ".h", ".cpp", ".hpp", ".cc", ".java",
@@ -201,6 +202,7 @@ class Design:
     verify: list = field(default_factory=list)
     tool_status: dict = field(default_factory=dict)
     tool_env: ToolEnv = field(default_factory=ToolEnv)
+    profile: DomainProfile = field(default_factory=DomainProfile)
     notes: str = ""
     sources: list = field(default_factory=list)
     local_refs: list = field(default_factory=list)
@@ -222,6 +224,21 @@ class Design:
                          for r in self.rubric)
 
 
+def merge_profile_rubric(rubric: list, profile: DomainProfile) -> list:
+    """force the domain's criteria into the rubric at their stated weights;
+    the designer's own criteria share whatever weight is left."""
+    have = {r["criterion"].lower() for r in rubric}
+    forced = [dict(r) for r in profile.rubric if r.get("criterion", "").lower() not in have]
+    if not forced:
+        return rubric
+    forced_w = min(sum(float(r.get("weight", 10)) for r in forced), 60)  # keep 40+ for task criteria
+    scale = (100 - forced_w) / 100
+    out = [{**r, "weight": round(r["weight"] * scale, 1)} for r in rubric]
+    total = sum(float(r.get("weight", 10)) for r in forced) or 1
+    out += [{**r, "weight": round(forced_w * float(r.get("weight", 10)) / total, 1)} for r in forced]
+    return out
+
+
 def _normalize_rubric(rubric: list) -> list:
     rubric = [r for r in rubric if isinstance(r, dict) and r.get("criterion")]
     if not rubric:
@@ -239,7 +256,9 @@ def _normalize_rubric(rubric: list) -> list:
 
 def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
                  docs_dir: str | None = None, context: str = "",
-                 emit: Emit = noop_emit, approve: Approve = _approve_all) -> Design:
+                 emit: Emit = noop_emit, approve: Approve = _approve_all,
+                 profile: DomainProfile | None = None) -> Design:
+    profile = profile or DomainProfile()
     # 1. local rag (free, no llm)
     local = bm25_top_k(load_chunks(docs_dir), task + " " + context, cfg.local_top_k)
     emit("research", f"local rag: {len(local)} chunks")
@@ -248,7 +267,8 @@ def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
     web, results = [], []
     if cfg.web_results > 0:
         ensure_tools(["pip:ddgs"], approve, emit)  # free search lib; falls back to wikipedia/arxiv
-        q = extract_json(llm.complete(budget, cfg.research_model, QUERY_SYS, f"TASK:\n{task}",
+        q = extract_json(llm.complete(budget, cfg.research_model,
+                                      f"{QUERY_SYS}\n{profile.block('search')}", f"TASK:\n{task}",
                                       200, json_mode=True, stage="queries").text, {})
         queries = [x for x in q.get("queries", []) if isinstance(x, str)][:3] or [task[:100]]
         web, results = gather_web(queries, cfg, task, emit)
@@ -272,6 +292,9 @@ def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
     if context:
         prompt += f"\n\nCHAT CONTEXT:\n{context}"
     system = DESIGN_SYS.replace("{registry}", ", ".join(registry_names())).replace("{{", "{").replace("}}", "}")
+    dom = profile.block("rules", "style", "units", "tools")
+    if dom:
+        system += f"\n\nDOMAIN: {profile.name}. The plan must satisfy:\n{dom}"
     r = llm.complete(budget, cfg.design_model, system, prompt, 2000, json_mode=True, stage="design")
     d = extract_json(r.text, {})
 
@@ -282,10 +305,11 @@ def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
         steps=d.get("steps", []),
         risks=d.get("risks", []),
         deliverables=d.get("deliverables", []),
-        rubric=_normalize_rubric(d.get("rubric", [])),
+        rubric=merge_profile_rubric(_normalize_rubric(d.get("rubric", [])), profile),
         notes=notes,
         sources=sources,
         local_refs=sorted({c["src"] for c in local}),
+        profile=profile,
     )
     design.tools = [t for t in (d.get("tools") or []) if isinstance(t, (str, dict))][:8]
     design.verify = [str(x) for x in d.get("verify", []) or [] if str(x).strip()][:4]

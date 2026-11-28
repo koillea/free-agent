@@ -52,8 +52,8 @@ def _slug(text: str) -> str:
 def build_report(gen: GenResult, review: dict, final_checks: dict, verify: list, budget: Budget) -> str:
     d, best = gen.design, gen.best
     L = [f"# Report\n\n**Task:** {d.task}\n",
-         f"**Final score:** {best.score if best else 0}/100  |  **Stopped:** {gen.stop_reason}  |  "
-         f"**Usage:** {budget.summary()}\n",
+         f"**Domain:** {d.profile.name}  |  **Final score:** {best.score if best else 0}/100 "
+         f"(before final review)  |  **Stopped:** {gen.stop_reason}  |  **Usage:** {budget.summary()}\n",
          f"## Problem\n{d.problem}\n",
          "## Plan\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(d.steps, 1)) + "\n"]
     if d.revisions:
@@ -61,12 +61,19 @@ def build_report(gen: GenResult, review: dict, final_checks: dict, verify: list,
     if d.risks:
         L.append("## Risks\n" + "\n".join(f"- {r.get('risk')}: {r.get('mitigation')}" for r in d.risks) + "\n")
     if best and best.rubric_scores:
-        L.append("## Rubric (final candidate)\n| criterion | weight | score | note |\n|---|---|---|---|")
-        L += [f"| {r['criterion']} | {r['weight']} | {r['score']}/10 | {r['issue'] or ''} |"
+        L.append("## Rubric (final candidate, median of grader votes)\n"
+                 "| criterion | weight | score | votes | note |\n|---|---|---|---|---|")
+        L += [f"| {r['criterion']} | {r['weight']} | {r['score']}/10 | "
+              f"{', '.join(str(v) for v in r.get('votes', []))} | {r['issue'] or ''} |"
               for r in best.rubric_scores]
         L.append("")
-    L.append("## Candidates\n| # | score | result |\n|---|---|---|")
-    L += [f"| {c.n} | {c.score} | {'kept' if c.kept else 'trashed'} |" for c in gen.history]
+    L.append("## Candidates\n| # | score | grader votes | spread | result |\n|---|---|---|---|---|")
+    L += [f"| {c.n} | {c.score} | {', '.join(map(str, c.votes))} | {c.vote_spread} | "
+          f"{'kept' if c.kept else 'trashed'} |" for c in gen.history]
+    noisy = [c.n for c in gen.history if c.vote_spread > 20]
+    if noisy:
+        L.append(f"\nGrader votes disagreed by more than 20 points on candidate(s) {noisy}; "
+                 "treat those scores as rough.")
     L.append("")
     if d.tool_status:
         L.append("## Tools\n" + "\n".join(f"- {k}: {v}" for k, v in d.tool_status.items()) + "\n")
@@ -125,7 +132,8 @@ def run_finalize(gen: GenResult, llm: LLM, cfg: Config, budget: Budget, output_f
         prompt = (f"TASK:\n{d.task}\n\nRESEARCH NOTES:\n{d.notes or '(none)'}\n\n"
                   f"STATIC CHECKS:\n{check_text(checks)}\n\nVERIFY RUNS:\n{verify_text(verify)}\n\n"
                   f"FILES:\n{render_files(files, cfg.max_render_chars)}")
-        r = extract_json(llm.complete(budget, cfg.review_model, REVIEW_SYS, prompt, 1500,
+        review_sys = f"{REVIEW_SYS}\n\n{d.profile.block('rules', 'units')}"
+        r = extract_json(llm.complete(budget, cfg.review_model, review_sys, prompt, 1500,
                                       json_mode=True, stage="review").text, {})
         files, applied, skipped = apply_edits(files, r.get("edits", []) or [])
         review = {"applied": applied, "unfixable": [str(x) for x in r.get("unfixable", []) or []]}
