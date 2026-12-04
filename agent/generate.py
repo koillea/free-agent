@@ -20,11 +20,28 @@ from __future__ import annotations
 
 import statistics
 from dataclasses import dataclass, field
+from typing import Any, TypedDict
 
-from .core import (LLM, Budget, Config, Emit, check_text, error_count, extract_json,
-                   noop_emit, parse_files, render_files, static_check)
+from .contracts import CheckReport, RubricRow, VerifyResult, to_float
+from .core import (
+    LLM,
+    Budget,
+    Config,
+    Emit,
+    check_text,
+    error_count,
+    extract_json,
+    noop_emit,
+    parse_files,
+    render_files,
+    static_check,
+)
 from .research import Design
 from .tools import run_verify, verify_text
+
+# every failing verify command / file with a syntax error costs this much, up to the cap
+FAIL_PENALTY = 5
+MAX_PENALTY = 40
 
 GEN_SYS = """ROLE: generator
 Implement the DESIGN below. Output ONLY files, each in exactly this format:
@@ -60,24 +77,33 @@ Reply ONLY JSON: {"steps": ["..."], "change_summary": "one sentence"}"""
 
 @dataclass
 class Candidate:
+    """one attempt at the deliverable, plus everything learned when scoring it."""
     n: int
-    files: dict
-    score: float = 0.0
-    rubric_scores: list = field(default_factory=list)
-    votes: list = field(default_factory=list)       # total score from each grader vote
+    files: dict[str, str]
+    score: float = 0.0                              # 0-100, after the check penalty
+    rubric_scores: list[RubricRow] = field(default_factory=list)
+    votes: list[float] = field(default_factory=list)  # total score from each grader vote
     vote_spread: float = 0.0                        # max - min of the votes (disagreement)
-    issues: list = field(default_factory=list)
-    checks: dict = field(default_factory=dict)
-    verify: list = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)  # fed to the next candidate as "fix these"
+    checks: CheckReport = field(default_factory=dict)
+    verify: list[VerifyResult] = field(default_factory=list)
     kept: bool = False
 
 
 @dataclass
 class GenResult:
+    """stage 2's output. best is None only if no candidate was ever scored."""
     best: Candidate | None
-    history: list
+    history: list[Candidate]
     stop_reason: str
     design: Design
+
+
+class Vote(TypedDict):
+    """one grader call: {criterion: (0-10 score, issue)}, its top issues, weighted total 0-100."""
+    scores: dict[str, tuple[float, str]]
+    top_issues: list[str]
+    total: float
 
 
 def _candidate_prompt(design: Design, best: Candidate | None, cfg: Config) -> str:
@@ -91,6 +117,8 @@ def _candidate_prompt(design: Design, best: Candidate | None, cfg: Config) -> st
 
 def generate_candidate(n: int, design: Design, best: Candidate | None, llm: LLM,
                        cfg: Config, budget: Budget) -> Candidate:
+    """ask the worker model for files. with a best candidate, the reply is a patch:
+    files it returns replace the best's, the rest carry over."""
     # design goes in the system prompt: stable across candidates -> local kv-cache reuse
     system = (f"{GEN_SYS}\n\n{design.profile.block('rules', 'style', 'units')}\n\n"
               f"DESIGN:\n{design.plan_text()}")
@@ -103,8 +131,10 @@ def generate_candidate(n: int, design: Design, best: Candidate | None, llm: LLM,
 
 
 def _grade_once(i: int, c: Candidate, design: Design, auto: str, files_text: str,
-                llm: LLM, cfg: Config, budget: Budget) -> dict:
-    """one independent vote: returns {criterion: (score, issue)}, top_issues, total."""
+                llm: LLM, cfg: Config, budget: Budget) -> Vote:
+    """one independent vote. vote i gets framing i, the rubric rotated by i, and a
+    temperature of 0.2 + 0.15*i (max 0.8), so votes don't share one blind spot.
+    a criterion the grader skipped or misnamed scores 0."""
     k = i % len(design.rubric) if design.rubric else 0
     rubric = design.rubric[k:] + design.rubric[:k]  # rotate order: no position bias
     rubric_text = "\n".join(f"- {r['criterion']}: {r.get('how_to_check', '')}" for r in rubric)
@@ -115,15 +145,15 @@ def _grade_once(i: int, c: Candidate, design: Design, auto: str, files_text: str
                                   stage=f"grade#{c.n}.{i + 1}",
                                   temperature=min(0.2 + 0.15 * i, 0.8)).text, {})
 
-    by_name = {str(s.get("criterion", "")).strip().lower(): s
-               for s in g.get("scores", []) if isinstance(s, dict)}
-    scores, total = {}, 0.0
+    raw_scores = g.get("scores", [])
+    by_name: dict[str, dict[str, Any]] = {
+        str(s.get("criterion", "")).strip().lower(): s
+        for s in (raw_scores if isinstance(raw_scores, list) else []) if isinstance(s, dict)}
+    scores: dict[str, tuple[float, str]] = {}
+    total = 0.0
     for r in design.rubric:
         s = by_name.get(r["criterion"].lower(), {})
-        try:
-            val = max(0.0, min(10.0, float(s.get("score", 0))))
-        except (TypeError, ValueError):
-            val = 0.0
+        val = max(0.0, min(10.0, to_float(s.get("score", 0))))
         scores[r["criterion"]] = (val, str(s.get("issue", "") or ""))
         total += r["weight"] * val / 10
     return {"scores": scores, "top_issues": [str(x) for x in g.get("top_issues", []) or []],
@@ -131,6 +161,12 @@ def _grade_once(i: int, c: Candidate, design: Design, auto: str, files_text: str
 
 
 def score_candidate(c: Candidate, design: Design, llm: LLM, cfg: Config, budget: Budget) -> Candidate:
+    """score = sum over criteria of weight * median(votes)/10, minus FAIL_PENALTY per
+    syntax error / failing verify (capped at MAX_PENALTY), floored at 0.
+
+    votes stop early when votes 1 and 2 are within cfg.vote_agree (the median of three
+    always lies between any two of them, so a third can't move it far) or when the
+    budget runs low. fills c.score, c.votes, c.rubric_scores, c.issues in place."""
     if not c.files:
         c.score, c.issues = 0.0, ["no files were produced in the required format"]
         return c
@@ -143,7 +179,7 @@ def score_candidate(c: Candidate, design: Design, llm: LLM, cfg: Config, budget:
     files_text = render_files(c.files, cfg.max_render_chars)
 
     # majority vote
-    votes = []
+    votes: list[Vote] = []
     for i in range(max(1, cfg.grader_votes)):
         votes.append(_grade_once(i, c, design, auto, files_text, llm, cfg, budget))
         if i == 1 and abs(votes[0]["total"] - votes[1]["total"]) <= cfg.vote_agree:
@@ -151,7 +187,8 @@ def score_candidate(c: Candidate, design: Design, llm: LLM, cfg: Config, budget:
         if budget.exhausted(cfg.finalize_reserve):
             break
 
-    rows, total = [], 0.0
+    rows: list[RubricRow] = []
+    total = 0.0
     for r in design.rubric:
         vals = [v["scores"][r["criterion"]][0] for v in votes]
         med = statistics.median(vals)
@@ -164,7 +201,7 @@ def score_candidate(c: Candidate, design: Design, llm: LLM, cfg: Config, budget:
     c.votes = [round(v["total"], 1) for v in votes]
     c.vote_spread = round(max(c.votes) - min(c.votes), 1)
     c.rubric_scores = rows
-    c.score = round(max(0.0, total - min(40, 5 * fails)), 1)
+    c.score = round(max(0.0, total - min(MAX_PENALTY, FAIL_PENALTY * fails)), 1)
 
     # issues: real check failures first, then issues raised by more than one vote's median view
     auto_issues = [f"{p}: {e}" for p, r in c.checks.items() for e in r["errors"]]
@@ -177,6 +214,8 @@ def score_candidate(c: Candidate, design: Design, llm: LLM, cfg: Config, budget:
 
 def redesign(design: Design, best: Candidate, trashed: Candidate, llm: LLM,
              cfg: Config, budget: Budget) -> Design:
+    """after a trash: ask for new steps. the rubric is never touched. an unusable reply
+    leaves the design as it was."""
     prompt = (f"TASK:\n{design.task}\n\nCURRENT STEPS:\n"
               + "\n".join(f"{i}. {s}" for i, s in enumerate(design.steps, 1))
               + f"\n\nBEST SCORE: {best.score}\nTRASHED SCORE: {trashed.score}\n"
@@ -191,6 +230,11 @@ def redesign(design: Design, best: Candidate, trashed: Candidate, llm: LLM,
 
 def run_generate(design: Design, llm: LLM, cfg: Config, budget: Budget,
                  emit: Emit = noop_emit) -> GenResult:
+    """stage 2: the keep/trash loop. a candidate is kept if it's the first one or beats
+    the best by cfg.min_gain; otherwise it's trashed and the design is revised.
+    stop reasons (GenResult.stop_reason): "target score reached", "early stop: N
+    candidate(s) trashed without improvement", "early stop: token/runtime budget",
+    "max candidates reached"."""
     best: Candidate | None = None
     history: list[Candidate] = []
     trashed_streak = 0
@@ -223,6 +267,7 @@ def run_generate(design: Design, llm: LLM, cfg: Config, budget: Budget,
                 stop = (f"early stop: {trashed_streak} candidate{'s' if trashed_streak > 1 else ''} "
                         "trashed without improvement")
                 break
-            design = redesign(design, best, cand, llm, cfg, budget)
+            if n < cfg.max_candidates:  # no point revising a plan nothing will follow
+                design = redesign(design, best, cand, llm, cfg, budget)
 
     return GenResult(best, history, stop, design)

@@ -10,50 +10,68 @@ pipeline.py - the one entry point a chat ui needs.
 
 stages: research (plan + rubric + tools) -> generate (candidates vs rubric) -> finalize (screen + package)
 modes (modes.py): answer (1 call, chat reply) | quick (light pipeline) | full. auto-picked per task.
+
+three seams, each a small protocol, each optional:
+    Agent(llm=..., searcher=..., installer=...)
+    llm        core.LLM               default OllamaLLM (FakeLLM for offline tests)
+    searcher   research.WebSearcher   default DefaultWebSearcher (free search)
+    installer  tools.ToolInstaller    default LocalToolInstaller (./.agent_tools)
 """
 
 from __future__ import annotations
 
 import copy
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
+from .contracts import Usage
 from .core import LLM, Budget, Config, Emit, OllamaLLM, noop_emit
 from .domains import apply_config, resolve_domain
 from .finalize import run_finalize
 from .generate import run_generate
 from .modes import ANSWER_SYS, apply_quick, choose_mode
-from .research import run_research
-from .tools import Approve, _approve_all, ensure_models
+from .research import DefaultWebSearcher, WebSearcher, run_research
+from .tools import Approve, LocalToolInstaller, ToolInstaller, _approve_all, ensure_models
 
 
 @dataclass
 class AgentResult:
+    """everything a chat ui needs. ok is False on error, or when a full/quick run produced
+    no files; `message` is always ready to post."""
     ok: bool
     package_path: str = ""
     score: float = 0.0
     domain: str = ""
     mode: str = ""
     stop_reason: str = ""
-    files: list = field(default_factory=list)
-    usage: dict = field(default_factory=dict)
+    files: list[str] = field(default_factory=list)
+    usage: Usage | dict[str, Any] = field(default_factory=dict)
     error: str = ""
     message: str = ""        # ready-to-post markdown for any chat ui
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class Agent:
+    """reusable: one Agent can run many tasks; each run gets its own copy of the config."""
+
     def __init__(self, llm: LLM | None = None, config: Config | None = None,
-                 approve: Approve | None = None, ollama_host: str = "http://localhost:11434"):
+                 approve: Approve | None = None, ollama_host: str = "http://localhost:11434",
+                 searcher: WebSearcher | None = None, installer: ToolInstaller | None = None):
         self.cfg = config or Config()
-        self.llm = llm or OllamaLLM(ollama_host, self.cfg)
+        self.llm: LLM = llm or OllamaLLM(ollama_host, self.cfg)
         self.approve = approve or _approve_all     # swap for a ui confirm dialog
         self.ollama_host = ollama_host
+        self.searcher: WebSearcher = searcher or DefaultWebSearcher()
+        self.installer: ToolInstaller = installer or LocalToolInstaller()
 
     def run(self, task: str, docs_dir: str | None = None, output_format: str | None = None,
             out_dir: str = "agent_output", context: str = "", domain: str | None = None,
             mode: str = "auto", on_event: Emit | None = None) -> AgentResult:
+        """run one task end to end. never raises: errors come back as ok=False with
+        `error` set. domain: profile name(s) like "embedded-iot+software", else detected.
+        mode: auto | full | quick | answer. context: earlier chat, for follow-ups."""
         emit = on_event or noop_emit
         cfg = copy.deepcopy(self.cfg)  # profile overrides apply to this run only
         budget = Budget(cfg)
@@ -83,7 +101,7 @@ class Agent:
             output_format = output_format or ("md" if mode == "quick" else "zip")
             emit("stage", "1/3 research + design")
             design = run_research(task, self.llm, cfg, budget, docs_dir, context, emit,
-                                  self.approve, profile)
+                                  self.approve, profile, self.searcher, self.installer)
 
             emit("stage", "2/3 generate")
             gen = run_generate(design, self.llm, cfg, budget, emit)

@@ -5,6 +5,10 @@ research.py - stage 1: draft / research. plans only, never writes the deliverabl
   2. web rag (free): small model writes queries -> ddgs search (fallback: wikipedia + arxiv)
      -> fetch pages -> bm25 keeps only relevant chunks -> small model writes paraphrased notes
   3. design: bigger model turns task + notes into a plan, risks, deliverables and a fixed rubric
+  4. tools: every tool the plan names is set up through the ToolInstaller
+
+web access goes through the WebSearcher protocol (search + fetch). pass your own to
+Agent(searcher=...) for a paid api, a company intranet, or a canned searcher in tests.
 """
 
 from __future__ import annotations
@@ -18,10 +22,12 @@ import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, ClassVar, Protocol, cast
 
+from .contracts import Chunk, RubricItem, SearchResult, Source, ToolItem, to_float
 from .core import LLM, Budget, Config, Emit, extract_json, noop_emit
 from .domains import DomainProfile
-from .tools import Approve, ToolEnv, _approve_all, ensure_tools, registry_names
+from .tools import Approve, LocalToolInstaller, ToolEnv, ToolInstaller, _approve_all, registry_names
 
 TEXT_EXT = {".txt", ".md", ".rst", ".py", ".c", ".h", ".cpp", ".hpp", ".cc", ".java",
             ".js", ".ts", ".go", ".rs", ".v", ".sv", ".vhd", ".s", ".asm", ".json",
@@ -30,10 +36,11 @@ TEXT_EXT = {".txt", ".md", ".rst", ".py", ".c", ".h", ".cpp", ".hpp", ".cc", ".j
 
 # ---------------------------------------------------------------- local rag
 
-def load_chunks(docs_dir: str | None, chunk_chars: int = 1200) -> list[dict]:
+def load_chunks(docs_dir: str | None, chunk_chars: int = 1200) -> list[Chunk]:
+    """split every text-like file (TEXT_EXT, <2 MB) under docs_dir into fixed-size chunks."""
     if not docs_dir:
         return []
-    chunks = []
+    chunks: list[Chunk] = []
     for f in sorted(Path(docs_dir).rglob("*")):
         if not f.is_file() or f.suffix.lower() not in TEXT_EXT or f.stat().st_size > 2_000_000:
             continue
@@ -47,7 +54,9 @@ def _tokens(s: str) -> list[str]:
     return re.findall(r"[a-z0-9_]{2,}", s.lower())
 
 
-def bm25_top_k(chunks: list[dict], query: str, k: int, k1=1.5, b=0.75) -> list[dict]:
+def bm25_top_k(chunks: list[Chunk], query: str, k: int, k1: float = 1.5, b: float = 0.75) -> list[Chunk]:
+    """the k chunks that best match query by okapi bm25 (standard k1/b). chunks with no
+    query term are never returned, so the result can be shorter than k."""
     if not chunks or k <= 0:
         return []
     docs = [_tokens(c["text"]) for c in chunks]
@@ -56,7 +65,7 @@ def bm25_top_k(chunks: list[dict], query: str, k: int, k1=1.5, b=0.75) -> list[d
     n = len(docs)
     q = set(_tokens(query))
     scored = []
-    for c, d in zip(chunks, docs):
+    for c, d in zip(chunks, docs, strict=True):
         tf = Counter(d)
         s = 0.0
         for t in q:
@@ -80,17 +89,22 @@ def _get(url: str, timeout: int = 15) -> str:
         ctype = r.headers.get("Content-Type", "text")
         if not any(t in ctype for t in ("text", "json", "xml")):
             return ""  # skip pdfs, images, binaries
-        return r.read(1_500_000).decode("utf-8", "ignore")
+        return str(r.read(1_500_000).decode("utf-8", "ignore"))
 
 
 def html_to_text(raw: str) -> str:
+    """crude but dependency-free: drop script/style/nav blocks and tags, unescape, squash space."""
     raw = re.sub(r"(?is)<(script|style|nav|footer|header|noscript).*?</\1>", " ", raw)
     raw = re.sub(r"(?s)<[^>]+>", " ", raw)
     return re.sub(r"\s+", " ", html.unescape(raw)).strip()
 
 
-def web_search(query: str, n: int) -> list[dict]:
-    """returns [{title, url, snippet}]. ddgs if installed, else wikipedia + arxiv (no keys)."""
+ARXIV_ENTRY_RE = re.compile(r"<entry>.*?<title>(.*?)</title>.*?<id>(.*?)</id>.*?<summary>(.*?)</summary>", re.S)
+
+
+def web_search(query: str, n: int) -> list[SearchResult]:
+    """returns [{title, url, snippet}]. ddgs if installed, else wikipedia + arxiv (no keys).
+    never raises: a dead network just means fewer (or no) results."""
     try:
         try:
             from ddgs import DDGS
@@ -101,7 +115,7 @@ def web_search(query: str, n: int) -> list[dict]:
                  "snippet": r.get("body", "")} for r in res if r.get("href")]
     except Exception:
         pass
-    out = []
+    out: list[SearchResult] = []
     try:
         q = urllib.parse.quote(query)
         data = json.loads(_get("https://en.wikipedia.org/w/api.php?action=query&list=search"
@@ -114,26 +128,52 @@ def web_search(query: str, n: int) -> list[dict]:
         pass
     try:
         q = urllib.parse.quote(query)
-        xml = _get(f"http://export.arxiv.org/api/query?search_query=all:{q}&max_results=2")
-        for title, link, summ in re.findall(r"<entry>.*?<title>(.*?)</title>.*?<id>(.*?)</id>.*?<summary>(.*?)</summary>", xml, re.S):
+        xml = _get(f"https://export.arxiv.org/api/query?search_query=all:{q}&max_results=2")
+        for title, link, summ in ARXIV_ENTRY_RE.findall(xml):
             out.append({"title": " ".join(title.split()), "url": link.strip(), "snippet": " ".join(summ.split())})
     except Exception:
         pass
     return out[:n]
 
 
-def gather_web(queries: list[str], cfg: Config, task: str, emit: Emit) -> tuple[list[dict], list[dict]]:
-    """search, fetch top pages, keep only the most relevant chunks. no llm, no cost."""
-    results, seen = [], set()
+class WebSearcher(Protocol):
+    """the web seam. `requires` lists tools the installer should set up first."""
+    requires: ClassVar[list[ToolItem]]
+
+    def search(self, query: str, n: int) -> list[SearchResult]: ...
+
+    def fetch(self, url: str) -> str:
+        """page text (not html) or "" for non-text; may raise on network errors."""
+        ...
+
+
+class DefaultWebSearcher:
+    """free: ddgs if installable, else wikipedia + arxiv. no api keys."""
+    requires: ClassVar[list[ToolItem]] = ["pip:ddgs"]
+
+    def search(self, query: str, n: int) -> list[SearchResult]:
+        return web_search(query, n)
+
+    def fetch(self, url: str) -> str:
+        return html_to_text(_get(url))
+
+
+def gather_web(queries: list[str], cfg: Config, task: str, emit: Emit,
+               searcher: WebSearcher | None = None) -> tuple[list[Chunk], list[SearchResult]]:
+    """search, fetch top pages, keep only the most relevant chunks. no llm, no cost.
+    returns (top chunks for the notes prompt, every unique search result)."""
+    searcher = searcher or DefaultWebSearcher()
+    results: list[SearchResult] = []
+    seen: set[str] = set()
     for q in queries:
-        for r in web_search(q, cfg.web_results):
+        for r in searcher.search(q, cfg.web_results):
             if r["url"] not in seen:
                 seen.add(r["url"])
                 results.append(r)
-    chunks = [{"src": r["url"], "text": f"{r['title']}: {r['snippet']}"} for r in results]
+    chunks: list[Chunk] = [{"src": r["url"], "text": f"{r['title']}: {r['snippet']}"} for r in results]
     for r in results[:cfg.fetch_pages]:
         try:
-            text = html_to_text(_get(r["url"]))
+            text = searcher.fetch(r["url"])
         except Exception:
             continue
         for i in range(0, min(len(text), 60000), 1200):
@@ -191,24 +231,27 @@ Keep every string short."""
 
 @dataclass
 class Design:
+    """stage 1's output and stages 2-3's input. the rubric is fixed once made: redesign
+    may change `steps`, never the rubric, so candidate scores stay comparable."""
     task: str
     problem: str = ""
-    assumptions: list = field(default_factory=list)
-    steps: list = field(default_factory=list)
-    risks: list = field(default_factory=list)
-    deliverables: list = field(default_factory=list)
-    rubric: list = field(default_factory=list)
-    tools: list = field(default_factory=list)
-    verify: list = field(default_factory=list)
-    tool_status: dict = field(default_factory=dict)
+    assumptions: list[Any] = field(default_factory=list)
+    steps: list[str] = field(default_factory=list)
+    risks: list[dict[str, Any]] = field(default_factory=list)
+    deliverables: list[dict[str, Any]] = field(default_factory=list)
+    rubric: list[RubricItem] = field(default_factory=list)   # weights sum to ~100
+    tools: list[ToolItem] = field(default_factory=list)
+    verify: list[str] = field(default_factory=list)
+    tool_status: dict[str, str] = field(default_factory=dict)
     tool_env: ToolEnv = field(default_factory=ToolEnv)
     profile: DomainProfile = field(default_factory=DomainProfile)
     notes: str = ""
-    sources: list = field(default_factory=list)
-    local_refs: list = field(default_factory=list)
-    revisions: list = field(default_factory=list)
+    sources: list[Source] = field(default_factory=list)
+    local_refs: list[str] = field(default_factory=list)
+    revisions: list[str] = field(default_factory=list)
 
     def plan_text(self) -> str:
+        """the plan as the generator sees it (goes in its system prompt)."""
         risks = "\n".join(f"- {r.get('risk')} -> {r.get('mitigation')}" for r in self.risks)
         dels = "\n".join(f"- {d.get('path')}: {d.get('purpose')}" for d in self.deliverables)
         steps = "\n".join(f"{i}. {s}" for i, s in enumerate(self.steps, 1))
@@ -224,32 +267,45 @@ class Design:
                          for r in self.rubric)
 
 
-def merge_profile_rubric(rubric: list, profile: DomainProfile) -> list:
+def merge_profile_rubric(rubric: list[RubricItem], profile: DomainProfile) -> list[RubricItem]:
     """force the domain's criteria into the rubric at their stated weights;
     the designer's own criteria share whatever weight is left."""
     have = {r["criterion"].lower() for r in rubric}
-    forced = [dict(r) for r in profile.rubric if r.get("criterion", "").lower() not in have]
+    forced = [r.copy() for r in profile.rubric if r.get("criterion", "").lower() not in have]
     if not forced:
         return rubric
-    forced_w = min(sum(float(r.get("weight", 10)) for r in forced), 60)  # keep 40+ for task criteria
+    forced_w = min(sum(to_float(r.get("weight", 10), 10) for r in forced), 60)  # keep 40+ for task criteria
     scale = (100 - forced_w) / 100
-    out = [{**r, "weight": round(r["weight"] * scale, 1)} for r in rubric]
-    total = sum(float(r.get("weight", 10)) for r in forced) or 1
-    out += [{**r, "weight": round(forced_w * float(r.get("weight", 10)) / total, 1)} for r in forced]
+    out = [_reweight(r, round(r["weight"] * scale, 1)) for r in rubric]
+    total = sum(to_float(r.get("weight", 10), 10) for r in forced) or 1
+    out += [_reweight(r, round(forced_w * to_float(r.get("weight", 10), 10) / total, 1)) for r in forced]
     return out
 
 
-def _normalize_rubric(rubric: list) -> list:
-    rubric = [r for r in rubric if isinstance(r, dict) and r.get("criterion")]
+def _reweight(r: RubricItem, weight: float) -> RubricItem:
+    out = r.copy()
+    out["weight"] = weight
+    return out
+
+
+def _normalize_rubric(raw: Any) -> list[RubricItem]:
+    """clean the designer's rubric: drop non-criteria, fall back to a generic rubric if
+    nothing is left, and rescale weights to sum to 100 (missing/zero/non-numeric weights
+    get an equal share). mutates and returns the criterion dicts."""
+    rubric: list[dict[str, Any]] = [r for r in (raw if isinstance(raw, list) else [])
+                                    if isinstance(r, dict) and r.get("criterion")]
     if not rubric:
         rubric = [{"criterion": "correctness", "weight": 50, "how_to_check": "no errors"},
                   {"criterion": "meets all requirements", "weight": 35, "how_to_check": "each ask covered"},
                   {"criterion": "clarity", "weight": 15, "how_to_check": "readable, organized"}]
-    total = sum(max(float(r.get("weight", 0)), 0) for r in rubric) or len(rubric)
-    for r in rubric:
-        w = max(float(r.get("weight", 0)), 0) or total / len(rubric)
+    given = [max(to_float(r.get("weight", 0)), 0) for r in rubric]
+    share = (sum(given) or len(rubric)) / len(rubric)   # missing weights get the average
+    filled = [w or share for w in given]
+    total = sum(filled)
+    for r, w in zip(rubric, filled, strict=True):
+        r["criterion"] = str(r["criterion"])
         r["weight"] = round(100 * w / total, 1)
-    return rubric
+    return cast(list[RubricItem], rubric)
 
 
 # ---------------------------------------------------------------- stage entry
@@ -257,23 +313,30 @@ def _normalize_rubric(rubric: list) -> list:
 def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
                  docs_dir: str | None = None, context: str = "",
                  emit: Emit = noop_emit, approve: Approve = _approve_all,
-                 profile: DomainProfile | None = None) -> Design:
+                 profile: DomainProfile | None = None, searcher: WebSearcher | None = None,
+                 installer: ToolInstaller | None = None) -> Design:
+    """stage 1. plans only: never writes the deliverable. web is skipped when
+    cfg.web_results == 0 (offline / quick mode)."""
     profile = profile or DomainProfile()
+    searcher = searcher or DefaultWebSearcher()
+    installer = installer or LocalToolInstaller()
     # 1. local rag (free, no llm)
     local = bm25_top_k(load_chunks(docs_dir), task + " " + context, cfg.local_top_k)
     emit("research", f"local rag: {len(local)} chunks")
 
     # 2. web rag (free search; small model only writes queries and notes)
-    web, results = [], []
+    web: list[Chunk] = []
+    results: list[SearchResult] = []
     if cfg.web_results > 0:
-        ensure_tools(["pip:ddgs"], approve, emit)  # free search lib; falls back to wikipedia/arxiv
+        if searcher.requires:  # default: the free ddgs lib; it falls back to wikipedia/arxiv
+            installer.ensure(list(searcher.requires), approve, emit)
         q = extract_json(llm.complete(budget, cfg.research_model,
                                       f"{QUERY_SYS}\n{profile.block('search')}", f"TASK:\n{task}",
                                       200, json_mode=True, stage="queries").text, {})
         queries = [x for x in q.get("queries", []) if isinstance(x, str)][:3] or [task[:100]]
-        web, results = gather_web(queries, cfg, task, emit)
+        web, results = gather_web(queries, cfg, task, emit, searcher)
 
-    notes, sources = "", []
+    notes, sources = "", cast(list[Source], [])
     refs = [(c["src"], c["text"]) for c in local] + [(c["src"], c["text"]) for c in web]
     if refs:
         srcs = list(dict.fromkeys(src for src, _ in refs))
@@ -284,7 +347,7 @@ def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
         r = llm.complete(budget, cfg.research_model, RESEARCH_SYS, prompt, 900, stage="research")
         notes = r.text.rsplit("NOTES:", 1)[-1].strip()
         titles = {x["url"]: x["title"] for x in results}
-        sources = [{"n": i + 1, "url": u, "title": titles.get(u, Path(u).name)} for i, u in enumerate(srcs)]
+        sources = [Source(n=i + 1, url=u, title=titles.get(u, Path(u).name)) for i, u in enumerate(srcs)]
         emit("research", f"notes: {len(notes.split())} words from {len(sources)} sources")
 
     # 3. design + rubric (strong model, small input: task + notes only)
@@ -317,5 +380,5 @@ def run_research(task: str, llm: LLM, cfg: Config, budget: Budget,
                    f"{len(design.tools)} tools, {len(design.verify)} verify cmds")
 
     # 4. configure every tool the plan needs (general protocol in tools.py)
-    design.tool_env, design.tool_status = ensure_tools(design.tools, approve, emit)
+    design.tool_env, design.tool_status = installer.ensure(design.tools, approve, emit)
     return design

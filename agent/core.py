@@ -1,6 +1,13 @@
 """
 core.py - shared pieces for every stage: config, budget, free llm adapters, parsing, checks.
 no ui code and no paid apis. stdlib only.
+
+    Config      every tunable knob, with the defaults explained in docs/DESIGN.md
+    Budget      token + wall-clock accounting; stages ask it whether to stop
+    LLM         the model protocol every stage calls (complete -> Reply)
+    OllamaLLM / OpenAICompatLLM / FakeLLM   the three built-in implementations
+    parse_files / render_files              the "=== FILE: path ===" wire format
+    static_check                            free syntax/placeholder checks, no model call
 """
 
 from __future__ import annotations
@@ -8,16 +15,24 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from typing import Any, Protocol, TypeVar
 
+from .contracts import CheckReport, FileReport, Usage
+
+# progress callback: emit(stage, message). the chat ui shows these as status lines.
 Emit = Callable[[str, str], None]
+T = TypeVar("T")
 
 
 # ---------------------------------------------------------------- config
 
 @dataclass
 class Config:
+    """every knob in one place. a run deep-copies it, so domain profiles and quick mode
+    only change their own run. rationale for the defaults: docs/DESIGN.md."""
+
     # free local models via ollama (ollama pull qwen3:4b && ollama pull qwen3:8b)
     # small model reads/grades, bigger model only where quality is made
     research_model: str = "qwen3:4b"
@@ -59,9 +74,10 @@ class Budget:
         self.cfg = cfg
         self.tokens = 0
         self.start = time.time()
-        self.calls: list[dict] = []
+        self.calls: list[dict[str, Any]] = []
 
-    def add(self, model: str, usage: dict, stage: str = ""):
+    def add(self, model: str, usage: dict[str, int], stage: str = "") -> None:
+        """record one model call. usage = {"in": prompt tokens, "out": completion tokens}."""
         n = usage.get("in", 0) + usage.get("out", 0)
         self.tokens += n
         self.calls.append({"stage": stage, "model": model, **usage})
@@ -70,10 +86,12 @@ class Budget:
         return time.time() - self.start
 
     def exhausted(self, reserve_frac: float = 0.0) -> bool:
+        """true once tokens or runtime hit the cap. reserve_frac holds back a share of
+        the token budget (generate passes cfg.finalize_reserve so finalize can still run)."""
         limit = self.cfg.max_total_tokens * (1 - reserve_frac)
         return self.tokens >= limit or self.elapsed() >= self.cfg.max_runtime_s
 
-    def summary(self) -> dict:
+    def summary(self) -> Usage:
         return {"tokens": self.tokens, "calls": len(self.calls),
                 "seconds": round(self.elapsed(), 1)}
 
@@ -82,11 +100,18 @@ class Budget:
 
 @dataclass
 class Reply:
+    """what every LLM.complete returns. text has <think> blocks already stripped."""
     text: str
-    sources: list[dict] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LLM(Protocol):
+    """the model seam. implement `complete` and the whole pipeline runs on your backend.
+
+    contract: record usage with budget.add(model, {"in": n, "out": m}, stage); honour
+    json_mode by asking the backend for a json object when it can (callers still parse
+    defensively with extract_json); temperature=None means "your default"."""
+
     def complete(self, budget: Budget, model: str, system: str, prompt: str,
                  max_tokens: int, json_mode: bool = False, stage: str = "",
                  temperature: float | None = None) -> Reply: ...
@@ -95,7 +120,7 @@ class LLM(Protocol):
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 
-def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
+def _post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> Any:
     import urllib.request
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json", **headers})
@@ -112,10 +137,11 @@ class OllamaLLM:
         self.cfg = cfg or Config()
         self.timeout = timeout
 
-    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage="",
-                 temperature=None):
+    def complete(self, budget: Budget, model: str, system: str, prompt: str,
+                 max_tokens: int, json_mode: bool = False, stage: str = "",
+                 temperature: float | None = None) -> Reply:
         temp = temperature if temperature is not None else (0.2 if json_mode else 0.4)
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": prompt}],
@@ -142,10 +168,11 @@ class OpenAICompatLLM:
         self.api_key = api_key
         self.timeout = timeout
 
-    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage="",
-                 temperature=None):
+    def complete(self, budget: Budget, model: str, system: str, prompt: str,
+                 max_tokens: int, json_mode: bool = False, stage: str = "",
+                 temperature: float | None = None) -> Reply:
         temp = temperature if temperature is not None else (0.2 if json_mode else 0.4)
-        payload = {"model": model, "max_tokens": max_tokens, "temperature": temp,
+        payload: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "temperature": temp,
                    "messages": [{"role": "system", "content": system},
                                 {"role": "user", "content": prompt}]}
         if json_mode:
@@ -160,16 +187,23 @@ class OpenAICompatLLM:
 
 
 class FakeLLM:
-    """offline stand-in: lets you wire up a ui and test the pipeline instantly."""
+    """offline stand-in: lets you wire up a ui and test the pipeline instantly.
 
-    def __init__(self, grade_sequence=(62, 58, 91), jitter=(0, 10, -1, 1, 0)):
+    routes on the "ROLE: <name>" first line of the system prompt. grader scores follow
+    grade_sequence (one base score per generated candidate; the last one repeats) plus
+    jitter (one offset per vote, cycling), so tests can script keep/trash/median paths.
+    the default run: 62 kept, 58 trashed + redesign, 91 kept -> target reached."""
+
+    def __init__(self, grade_sequence: tuple[float, ...] = (62, 58, 91),
+                 jitter: tuple[float, ...] = (0, 10, -1, 1, 0)):
         self.grades = list(grade_sequence)   # base score per candidate
         self.jitter = list(jitter)           # per-vote noise, exercises the median
         self.n_gen = 0
         self.n_vote = 0
 
-    def complete(self, budget, model, system, prompt, max_tokens, json_mode=False, stage="",
-                 temperature=None):
+    def complete(self, budget: Budget, model: str, system: str, prompt: str,
+                 max_tokens: int, json_mode: bool = False, stage: str = "",
+                 temperature: float | None = None) -> Reply:
         budget.add(model, {"in": len(system + prompt) // 4, "out": 50}, stage)
         role = system.split("\n", 1)[0]
         if "answerer" in role:
@@ -205,9 +239,6 @@ class FakeLLM:
                 "scores": [{"criterion": c, "score": s, "issue": "" if s >= 9 else "needs work"}
                            for c in ("correct", "complete", "clear")],
                 "top_issues": [] if s >= 9 else ["handle edge cases"]}))
-        if "redesigner" in role:
-            return Reply(json.dumps({"steps": ["validate input", "compute", "print result"],
-                                     "change_summary": "added validation first"}))
         if "reviewer" in role:
             return Reply(json.dumps({"edits": [{"path": "main.py", "find": "wrold",
                                                 "replace": "world", "reason": "typo"}],
@@ -221,13 +252,18 @@ FILE_RE = re.compile(r"^=== FILE: (.+?) ===\n(.*?)\n?=== END ===", re.S | re.M)
 
 
 def safe_path(p: str) -> str | None:
+    """normalize a model-written path to a safe relative one, or None to drop the file.
+    rejects empty parts, "..", and drive/stream syntax like "C:" that would escape the
+    output folder on windows."""
     p = p.strip().replace("\\", "/").lstrip("/")
-    if not p or any(part in ("..", "") for part in p.split("/")):
+    if not p or any(part in ("..", "") or ":" in part for part in p.split("/")):
         return None
     return p
 
 
 def parse_files(text: str) -> dict[str, str]:
+    """pull "=== FILE: path === ... === END ===" blocks out of a model reply.
+    unsafe paths are dropped; prose outside the blocks is ignored."""
     out = {}
     for path, body in FILE_RE.findall(text):
         sp = safe_path(path)
@@ -237,6 +273,7 @@ def parse_files(text: str) -> dict[str, str]:
 
 
 def render_files(files: dict[str, str], limit: int | None = None) -> str:
+    """inverse of parse_files. files past `limit` chars are listed by name only."""
     parts, total = [], 0
     for path, body in files.items():
         block = f"=== FILE: {path} ===\n{body.rstrip()}\n=== END ==="
@@ -248,18 +285,21 @@ def render_files(files: dict[str, str], limit: int | None = None) -> str:
     return "\n".join(parts)
 
 
-def extract_json(text: str, default):
+def extract_json(text: str, default: T) -> dict[str, Any] | T:
+    """the outermost {...} in a reply, parsed; `default` if there is none or it won't parse.
+    small models wrap json in prose or code fences, so this never raises."""
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         return default
     try:
-        return json.loads(m.group(0))
+        obj = json.loads(m.group(0))
     except json.JSONDecodeError:
         return default
+    return obj if isinstance(obj, dict) else default
 
 
-def noop_emit(stage: str, msg: str):
-    pass
+def noop_emit(stage: str, msg: str) -> None:
+    """default Emit: drop progress messages."""
 
 
 # ---------------------------------------------------------------- static checks (free)
@@ -278,12 +318,14 @@ def _strip_strings_comments(src: str, ext: str) -> str:
     return src
 
 
-def static_check(files: dict[str, str]) -> dict[str, dict[str, list[str]]]:
-    """syntax errors = errors, placeholders = warnings. no llm, no cost."""
+def static_check(files: dict[str, str]) -> CheckReport:
+    """syntax errors = errors, placeholders = warnings. no llm, no cost.
+    only files with findings appear in the report; {} means everything passed."""
     import ast
-    report = {}
+    report: CheckReport = {}
     for path, body in files.items():
-        errs, warns = [], []
+        errs: list[str] = []
+        warns: list[str] = []
         ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
         if ext == ".py":
             try:
@@ -306,11 +348,12 @@ def static_check(files: dict[str, str]) -> dict[str, dict[str, list[str]]]:
             warns.append(f"placeholder near: {body[max(0, m.start()-20):m.end()+20]!r}")
             break
         if errs or warns:
-            report[path] = {"errors": errs, "warnings": warns}
+            report[path] = FileReport(errors=errs, warnings=warns)
     return report
 
 
-def check_text(report: dict) -> str:
+def check_text(report: CheckReport) -> str:
+    """static_check report as prompt/report text."""
     if not report:
         return "all automated checks passed"
     lines = []
@@ -320,5 +363,6 @@ def check_text(report: dict) -> str:
     return "\n".join(lines)
 
 
-def error_count(report: dict) -> int:
+def error_count(report: CheckReport) -> int:
+    """errors only; warnings (placeholders) never cost score."""
     return sum(len(r["errors"]) for r in report.values())

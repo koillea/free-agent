@@ -29,6 +29,15 @@ where specs come from:
      downloads limited to trusted hosts, no post commands, every step goes through approve()
 shorthand: "oss-cad-suite" (registry name), "pip:numpy", "npm:typescript", "sys:iverilog"
 
+trust model (see docs/DESIGN.md): llm-written specs can't run "post" steps, can only
+download from TRUSTED_HOSTS, and their "check"/"import" fields are restricted to a
+version-style probe of a program they provide / a plain module name. verify commands
+(run_verify) DO run model-written code from the candidate, unsandboxed beyond a temp
+dir and a program allow-list: run the agent in a container or vm if that matters.
+
+swap the whole thing by passing any object with an `ensure(items, approve, emit)`
+method (the ToolInstaller protocol) to Agent(installer=...).
+
 everything installs under ./.agent_tools/<name>/ and is recorded in manifest.json,
 so later runs reuse it. nothing touches your global PATH.
 """
@@ -48,13 +57,17 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Protocol
 
+from .contracts import ToolItem, VerifyResult
 from .core import Emit, noop_emit
 
+# asked before every install/download, with a one-line description. return False to refuse.
 Approve = Callable[[str], bool]
+Spec = dict[str, Any]
 
 TOOLS_DIR = Path(os.environ.get("AGENT_TOOLS_DIR", ".agent_tools")).resolve()
 MANIFEST = TOOLS_DIR / "manifest.json"
@@ -64,18 +77,25 @@ TRUSTED_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.
                  "api.github.com", "files.pythonhosted.org", "registry.npmjs.org")
 
 # base programs verify commands may run; installed tools add their "provides"
-RUN_ALLOW = {"python", "python3", "pytest", "make", "cmake", "node", "npx", "tsc", "javac",
+RUN_ALLOW: set[str] = {"python", "python3", "pytest", "make", "cmake", "node", "npx", "tsc", "javac",
              "java", "go", "rustc", "cargo", "gcc", "g++", "clang", "clang++", "cc",
              "dotnet", "ruby", "lua", "sqlite3"}
 
 
+# untrusted (llm-written) specs: what "import" and "check" may contain
+MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+FLAG_RE = re.compile(r"^-{1,2}[A-Za-z][A-Za-z0-9_\-]*$")
+
+
 def _approve_all(desc: str) -> bool:
+    """default Approve: allow everything (the cli's --ask swaps in a y/N prompt)."""
     return True
 
 
 # ---------------------------------------------------------------- platform
 
-def plat() -> dict:
+def plat() -> dict[str, str]:
+    """current os/arch in the spellings release assets use: os, arch, arch_alt, os_alt."""
     s = platform.system().lower()
     os_ = {"darwin": "darwin", "windows": "windows"}.get(s, "linux")
     m = platform.machine().lower()
@@ -97,10 +117,11 @@ def _fill(s: str, root: Path | None = None) -> str:
 class ToolEnv:
     """environment additions from every configured tool; pass to subprocess runs."""
     path: list[str] = field(default_factory=list)
-    vars: dict = field(default_factory=dict)
-    allowed: set = field(default_factory=lambda: set(RUN_ALLOW))
+    vars: dict[str, str] = field(default_factory=dict)
+    allowed: set[str] = field(default_factory=lambda: set(RUN_ALLOW))
 
-    def merge(self, env: dict, root: Path, provides: list[str]):
+    def merge(self, env: dict[str, Any], root: Path, provides: list[str]) -> None:
+        """add a tool's env (PATH entries go first) and allow-list what it provides."""
         for k, v in (env or {}).items():
             vals = v if isinstance(v, list) else [v]
             filled = []
@@ -114,7 +135,7 @@ class ToolEnv:
                 self.vars[k] = os.pathsep.join(vals)
         self.allowed |= {Path(x).name for x in provides}
 
-    def environ(self) -> dict:
+    def environ(self) -> dict[str, str]:
         e = {**os.environ, **self.vars}
         e["PATH"] = os.pathsep.join(self.path + [os.environ.get("PATH", "")])
         e["PYTHONPATH"] = os.pathsep.join([str(TOOLS_DIR / "_pip"), os.environ.get("PYTHONPATH", "")])
@@ -126,7 +147,8 @@ class ToolEnv:
 
 # ---------------------------------------------------------------- registry + specs
 
-def load_registry() -> dict:
+def load_registry() -> dict[str, Spec]:
+    """built-in recipes, then $AGENT_TOOL_REGISTRY on top. registry specs are trusted."""
     reg = {}
     for p in (BUILTIN_REGISTRY, os.environ.get("AGENT_TOOL_REGISTRY")):
         if p and Path(p).is_file():
@@ -139,7 +161,7 @@ def registry_names() -> list[str]:
     return sorted(load_registry())
 
 
-def resolve(item, registry: dict) -> dict | None:
+def resolve(item: ToolItem, registry: dict[str, Spec]) -> Spec | None:
     """turn a shorthand string or llm-written dict into a full spec."""
     if isinstance(item, str):
         s = item.strip()
@@ -147,9 +169,9 @@ def resolve(item, registry: dict) -> dict | None:
             return dict(registry[s.lower()])
         kind, _, val = s.partition(":")
         if val and kind in ("pip", "npm", "sys"):
-            name = re.split(r"[\[<>=!~@]", val, 1)[0] if kind != "npm" else val
+            name = re.split(r"[\[<>=!~@]", val, maxsplit=1)[0] if kind != "npm" else val
             key = {"sys": "system"}.get(kind, kind)
-            spec = {"name": f"{kind}-{name}", "install": [{key: val}],
+            spec: Spec = {"name": f"{kind}-{name}", "install": [{key: val}],
                     "provides": [] if kind == "pip" else [name]}
             if kind == "sys":
                 spec["install"] = [{"system": {m: val for m in ("apt", "brew", "dnf", "pacman", "choco")}}]
@@ -168,37 +190,54 @@ def resolve(item, registry: dict) -> dict | None:
     return None
 
 
-def _platform_spec(spec: dict) -> dict:
+def _platform_spec(spec: Spec) -> Spec:
     over = (spec.get("platforms") or {}).get(plat()["os"], {})
     return {**spec, **over}
 
 
 # ---------------------------------------------------------------- manifest
 
-def _manifest() -> dict:
+def _manifest() -> dict[str, Any]:
     try:
-        return json.loads(MANIFEST.read_text())
+        m = json.loads(MANIFEST.read_text())
     except Exception:
         return {}
+    return m if isinstance(m, dict) else {}
 
 
-def _save_manifest(m: dict):
+def _save_manifest(m: dict[str, Any]) -> None:
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     MANIFEST.write_text(json.dumps(m, indent=2))
 
 
 # ---------------------------------------------------------------- checks
 
-def _run(argv: list[str], env: dict | None = None, cwd=None, timeout=900):
+def _run(argv: list[str], env: dict[str, str] | None = None, cwd: str | Path | None = None,
+         timeout: int = 900) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
 
 
-def _check(spec: dict, env: ToolEnv) -> bool:
-    if spec.get("import"):
+def _untrusted_probe_ok(spec: Spec) -> bool:
+    """an llm-written "check" may only be `<a program it provides> [--flags]`,
+    e.g. "yosys -V", so a bad spec can't smuggle in an arbitrary command."""
+    try:
+        argv = shlex.split(_fill(str(spec.get("check", ""))))
+    except ValueError:
+        return False
+    provides = {Path(p).name for p in spec.get("provides", []) or []}
+    return bool(argv) and argv[0] in provides and all(FLAG_RE.match(a) for a in argv[1:])
+
+
+def _check(spec: Spec, env: ToolEnv) -> bool:
+    """is the tool usable right now? import probe, else check command, else all provides on PATH."""
+    trusted = spec.get("_trusted", False)
+    if spec.get("import") and (trusted or MODULE_RE.match(str(spec["import"]))):
         r = _run([sys.executable, "-c", f"import {spec['import'].replace('-', '_')}"], env.environ(), timeout=60)
         if r.returncode == 0:
             return True
     cmd = spec.get("check")
+    if cmd and not trusted and not _untrusted_probe_ok(spec):
+        cmd = None  # fall back to "are the provided programs on PATH"
     if not cmd and spec.get("provides"):
         return all(env.which(p) for p in spec["provides"])
     if not cmd:
@@ -254,7 +293,7 @@ def _host_ok(url: str, trusted: bool) -> bool:
 
 
 def _download(url: str, dest: Path, emit: Emit) -> Path:
-    headers = {"User-Agent": "free-agent"}
+    headers: dict[str, str] = {"User-Agent": "free-agent"}
     if "api.github.com" in url and os.environ.get("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
     req = urllib.request.Request(url, headers=headers)
@@ -270,7 +309,8 @@ def _download(url: str, dest: Path, emit: Emit) -> Path:
     return dest
 
 
-def _extract(archive: Path, root: Path):
+def _extract(archive: Path, root: Path) -> None:
+    """unpack .tar*/.zip into root, refusing absolute or ".." member paths."""
     root.mkdir(parents=True, exist_ok=True)
     name = archive.name.lower()
     if name.endswith((".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar")):
@@ -296,12 +336,14 @@ def _extract(archive: Path, root: Path):
                 p.chmod(p.stat().st_mode | 0o111)
 
 
-def _github_asset(repo: str, pattern, emit: Emit) -> str:
+def _github_asset(repo: str, pattern: str | dict[str, str], emit: Emit) -> str:
+    """download url of the latest release asset matching pattern (per-platform dict allowed)."""
     if isinstance(pattern, dict):  # per-platform patterns: {"linux-x64": "..."}
         p = plat()
-        pattern = pattern.get(f"{p['os']}-{p['arch']}") or pattern.get(p["os"])
-        if not pattern:
+        picked = pattern.get(f"{p['os']}-{p['arch']}") or pattern.get(p["os"])
+        if not picked:
             raise ValueError("no release asset for this platform")
+        pattern = picked
     rx = re.compile(_fill(pattern))
     tmp = Path(tempfile.mkdtemp()) / "rel.json"
     _download(f"https://api.github.com/repos/{repo}/releases/latest", tmp, noop_emit)
@@ -309,11 +351,12 @@ def _github_asset(repo: str, pattern, emit: Emit) -> str:
     for a in rel.get("assets", []):
         if rx.search(a["name"]):
             emit("tools", f"{repo} {rel.get('tag_name')}: {a['name']} ({a.get('size', 0) // 1_000_000} MB)")
-            return a["browser_download_url"]
+            return str(a["browser_download_url"])
     raise ValueError(f"no asset in {repo} matching {rx.pattern}")
 
 
-def _install_step(step: dict, spec: dict, root: Path, approve: Approve, emit: Emit) -> str:
+def _install_step(step: dict[str, Any], spec: Spec, root: Path, approve: Approve, emit: Emit) -> str:
+    """run one install method; returns a short "how" label or raises with the reason."""
     trusted = spec.get("_trusted", False)
     tag = "" if trusted else " [llm-proposed spec]"
 
@@ -347,9 +390,10 @@ def _install_step(step: dict, spec: dict, root: Path, approve: Approve, emit: Em
 
     if "system" in step:
         mgr = _manager()
-        pkg = (step["system"] or {}).get(mgr) if mgr else None
-        if not pkg:
+        found = (step["system"] or {}).get(mgr) if mgr else None
+        if not mgr or not found:
             raise ValueError(f"no system package for manager {mgr}")
+        pkg = str(found)
         if not NAME_RE.match(pkg):
             raise ValueError("invalid package name")
         cmd = _system_cmd(mgr, pkg)
@@ -386,16 +430,20 @@ def _install_step(step: dict, spec: dict, root: Path, approve: Approve, emit: Em
 
 # ---------------------------------------------------------------- public entry
 
-def ensure_tools(items: list, approve: Approve = _approve_all,
-                 emit: Emit = noop_emit) -> tuple[ToolEnv, dict]:
-    """resolve -> check -> install -> configure -> re-check, for every requested tool."""
+def ensure_tools(items: list[ToolItem], approve: Approve = _approve_all,
+                 emit: Emit = noop_emit) -> tuple[ToolEnv, dict[str, str]]:
+    """resolve -> check -> install -> configure -> re-check, for every requested tool.
+
+    returns (env for subprocess runs, {tool name: status}). status starts with "ok",
+    "installed via ..." or "failed: ..."; the plan tells the generator not to depend on
+    failed tools. tools from earlier runs (manifest.json) are always on the env."""
     registry = load_registry()
     manifest = _manifest()
     env = ToolEnv()
-    status = {}
+    status: dict[str, str] = {}
 
     # reuse everything installed by earlier runs
-    for name, m in manifest.items():
+    for m in manifest.values():
         env.merge(m.get("env", {}), Path(m["root"]), m.get("provides", []))
 
     for item in items:
@@ -413,7 +461,7 @@ def ensure_tools(items: list, approve: Approve = _approve_all,
             status[name] = "ok"
             continue
 
-        errors = []
+        errors: list[str] = []
         for step in spec.get("install", []):
             try:
                 how = _install_step(step, spec, root, approve, emit)
@@ -423,8 +471,9 @@ def ensure_tools(items: list, approve: Approve = _approve_all,
             env.merge(spec.get("env", {}), root, spec.get("provides", []))
             for cmd in spec.get("post", []) if spec.get("_trusted") else []:
                 argv = shlex.split(_fill(cmd, root))
-                if env.which(argv[0]):
-                    _run([env.which(argv[0])] + argv[1:], env.environ(), cwd=root, timeout=300)
+                exe = env.which(argv[0])
+                if exe:
+                    _run([exe] + argv[1:], env.environ(), cwd=root, timeout=300)
             if _check(spec, env):
                 status[name] = f"installed via {how}"
                 manifest[name] = {"root": str(root), "env": spec.get("env", {}),
@@ -440,8 +489,8 @@ def ensure_tools(items: list, approve: Approve = _approve_all,
 
 def ensure_models(models: list[str], host: str = "http://localhost:11434",
                   approve: Approve = _approve_all, emit: Emit = noop_emit) -> dict[str, str]:
-    """pull any missing ollama models (free, one-time download)."""
-    status = {}
+    """pull any missing ollama models (free, one-time download). {model: "ok"|"installed"|"failed: ..."}."""
+    status: dict[str, str] = {}
     try:
         with urllib.request.urlopen(f"{host}/api/tags", timeout=10) as r:
             have = {m["name"] for m in json.loads(r.read()).get("models", [])}
@@ -468,10 +517,11 @@ def ensure_models(models: list[str], host: str = "http://localhost:11434",
 # ---------------------------------------------------------------- verification runs
 
 def run_verify(files: dict[str, str], commands: list[str], env: ToolEnv | None = None,
-               timeout: int = 120) -> list[dict]:
-    """write candidate to a temp dir and run each command there. no shell, allow-listed programs."""
+               timeout: int = 120) -> list[VerifyResult]:
+    """write candidate to a temp dir and run each command there. no shell, allow-listed programs.
+    a program that isn't installed is reported with missing=True and doesn't count as a fail."""
     env = env or ToolEnv()
-    results = []
+    results: list[VerifyResult] = []
     if not commands:
         return results
     with tempfile.TemporaryDirectory(prefix="agent_verify_") as d:
@@ -504,7 +554,25 @@ def run_verify(files: dict[str, str], commands: list[str], env: ToolEnv | None =
     return results
 
 
-def verify_text(results: list[dict]) -> str:
+def verify_text(results: list[VerifyResult]) -> str:
     if not results:
         return "no verify commands"
     return "\n".join(f"$ {r['cmd']} -> {'PASS' if r['ok'] else 'FAIL'}\n{r['out'][-600:]}" for r in results)
+
+
+# ---------------------------------------------------------------- the installer seam
+
+class ToolInstaller(Protocol):
+    """anything that can make tools available and say how to run them.
+    swap in a container-backed or no-op installer via Agent(installer=...)."""
+
+    def ensure(self, items: list[ToolItem], approve: Approve = _approve_all,
+               emit: Emit = noop_emit) -> tuple[ToolEnv, dict[str, str]]: ...
+
+
+class LocalToolInstaller:
+    """default: installs under ./.agent_tools with ensure_tools()."""
+
+    def ensure(self, items: list[ToolItem], approve: Approve = _approve_all,
+               emit: Emit = noop_emit) -> tuple[ToolEnv, dict[str, str]]:
+        return ensure_tools(items, approve, emit)

@@ -13,7 +13,9 @@ force a mode with mode="full" | "quick" | "answer".
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
+from .core import Config
 from .domains import DomainProfile
 
 QUESTION_START = ("what", "whats", "what's", "who", "when", "where", "why", "how", "is", "are",
@@ -27,17 +29,20 @@ RESEARCH_WORDS = ("research", "cite", "citation", "citations", "sources", "lates
                   "recent", "2025", "2026", "2027", "statistics", "studies", "references")
 LIGHT_DOMAINS = ("general", "technical-writing")
 
-QUICK_CONFIG = {"web_results": 0, "fetch_pages": 0, "grader_votes": 1,
+QUICK_CONFIG: dict[str, float | int] = {"web_results": 0, "fetch_pages": 0, "grader_votes": 1,
                 "max_candidates": 2, "patience": 1, "target_score": 80.0}
 
 
-def _has_word(text: str, words) -> bool:
+def _has_word(text: str, words: Iterable[str]) -> bool:
+    """whole-word match, so 'is' doesn't fire on 'list' and 'code' not on 'decode'."""
     return any(re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", text) for w in words)
 
 
 def choose_mode(task: str, profile: DomainProfile, docs_dir: str | None = None,
                 forced: str | None = None) -> tuple[str, str]:
-    """returns (mode, reason)."""
+    """returns (mode, reason). first matching rule wins, in this order:
+    forced -> docs given -> specialized domain -> research words -> >40 words (all full);
+    a question without a make-word -> answer; <=25 words -> quick; else full."""
     if forced and forced != "auto":
         if forced not in ("full", "quick", "answer"):
             raise ValueError(f"unknown mode {forced!r}; use auto, full, quick or answer")
@@ -64,7 +69,8 @@ def choose_mode(task: str, profile: DomainProfile, docs_dir: str | None = None,
     return "full", "default"
 
 
-def apply_quick(cfg) -> list[str]:
+def apply_quick(cfg: Config) -> list[str]:
+    """shrink cfg to the quick-mode settings in place; returns what changed."""
     changed = []
     for k, v in QUICK_CONFIG.items():
         if getattr(cfg, k) != v:

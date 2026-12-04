@@ -22,26 +22,34 @@ import os
 import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .contracts import RubricItem, ToolItem
+
+if TYPE_CHECKING:
+    from .core import Config
 
 BUILTIN = Path(__file__).with_name("domain_profiles.json")
 
 
 @dataclass
 class DomainProfile:
+    """what "good" means in one field. see the module docstring for each part."""
     name: str = "general"
     description: str = ""
-    keywords: list = field(default_factory=list)
-    rules: list = field(default_factory=list)
-    rubric: list = field(default_factory=list)
-    style: list = field(default_factory=list)
-    tools: list = field(default_factory=list)
-    verify_hints: list = field(default_factory=list)
-    units: list = field(default_factory=list)
-    search_hints: list = field(default_factory=list)
-    config: dict = field(default_factory=dict)
+    keywords: list[str] = field(default_factory=list)
+    rules: list[str] = field(default_factory=list)
+    rubric: list[RubricItem] = field(default_factory=list)
+    style: list[str] = field(default_factory=list)
+    tools: list[ToolItem] = field(default_factory=list)
+    verify_hints: list[str] = field(default_factory=list)
+    units: list[str] = field(default_factory=list)
+    search_hints: list[str] = field(default_factory=list)
+    config: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, d: dict) -> "DomainProfile":
+    def from_dict(cls, d: dict[str, Any]) -> DomainProfile:
+        """build from json, ignoring keys this version doesn't know (forward-compatible)."""
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in d.items() if k in known})
 
@@ -62,6 +70,8 @@ class DomainProfile:
 
 
 def load_profiles() -> dict[str, DomainProfile]:
+    """built-in profiles, then $AGENT_DOMAIN_PROFILES (same json shape) on top.
+    names are lower-cased; a "general" profile always exists."""
     profiles = {}
     for p in (BUILTIN, os.environ.get("AGENT_DOMAIN_PROFILES")):
         if p and Path(p).is_file():
@@ -76,25 +86,27 @@ def merge(profiles: list[DomainProfile]) -> DomainProfile:
     if len(profiles) == 1:
         return profiles[0]
 
-    def join(attr):
-        seen, out = set(), []
+    def join(attr: str) -> list[Any]:
+        seen: set[str] = set()
+        out: list[Any] = []
         for p in profiles:
             for x in getattr(p, attr):
-                key = json.dumps(x, sort_keys=True) if isinstance(x, dict) else x
+                key = json.dumps(x, sort_keys=True) if isinstance(x, dict) else str(x)
                 if key not in seen:
                     seen.add(key)
                     out.append(x)
         return out
 
-    config = {}
+    config: dict[str, Any] = {}
     for p in profiles:
         for k, v in p.config.items():
             config[k] = max(config.get(k, v), v) if isinstance(v, (int, float)) else v
     return DomainProfile(
         name="+".join(p.name for p in profiles),
         description="; ".join(p.description for p in profiles if p.description),
-        **{a: join(a) for a in ("keywords", "rules", "rubric", "style", "tools",
-                                "verify_hints", "units", "search_hints")},
+        keywords=join("keywords"), rules=join("rules"), rubric=join("rubric"),
+        style=join("style"), tools=join("tools"), verify_hints=join("verify_hints"),
+        units=join("units"), search_hints=join("search_hints"),
         config=config,
     )
 
@@ -105,7 +117,9 @@ def _hits(task: str, keywords: list[str]) -> int:
 
 
 def detect_domain(task: str, profiles: dict[str, DomainProfile] | None = None) -> DomainProfile:
-    """keyword scoring. takes the best match, plus a close second (e.g. iot + software)."""
+    """keyword scoring (whole-word, case-insensitive). takes the best match, plus a close
+    second when it has 2+ hits and at least half the winner's (e.g. iot + software).
+    no hits at all -> "general"."""
     profiles = profiles or load_profiles()
     scored = sorted(((_hits(task, p.keywords), p) for n, p in profiles.items() if n != "general"),
                     key=lambda x: -x[0])
@@ -118,6 +132,7 @@ def detect_domain(task: str, profiles: dict[str, DomainProfile] | None = None) -
 
 
 def resolve_domain(domain: str | None, task: str) -> DomainProfile:
+    """explicit "a+b" names win; otherwise detect from the task. unknown names raise."""
     profiles = load_profiles()
     if not domain:
         return detect_domain(task, profiles)
@@ -128,7 +143,7 @@ def resolve_domain(domain: str | None, task: str) -> DomainProfile:
     return merge([profiles[n] for n in names])
 
 
-def apply_config(profile: DomainProfile, cfg) -> list[str]:
+def apply_config(profile: DomainProfile, cfg: Config) -> list[str]:
     """apply a profile's Config overrides; returns what changed."""
     changed = []
     for k, v in profile.config.items():
