@@ -14,9 +14,22 @@ import re
 import time
 import zipfile
 from pathlib import Path
+from typing import Any, TypedDict, cast
 
-from .core import (LLM, Budget, Config, Emit, check_text, error_count, extract_json,
-                   noop_emit, parse_files, render_files, static_check)
+from .contracts import CheckReport, Edit, VerifyResult
+from .core import (
+    LLM,
+    Budget,
+    Config,
+    Emit,
+    check_text,
+    error_count,
+    extract_json,
+    noop_emit,
+    parse_files,
+    render_files,
+    static_check,
+)
 from .generate import GEN_SYS, GenResult
 from .tools import run_verify, verify_text
 
@@ -30,26 +43,38 @@ Each "find" must appear exactly once in that file and be as short as possible.
 Do not restyle or rewrite working code. Empty lists if nothing is wrong."""
 
 
-def apply_edits(files: dict, edits: list) -> tuple[dict, list, list]:
+class Review(TypedDict):
+    applied: list[Edit]
+    unfixable: list[str]
+
+
+def apply_edits(files: dict[str, str], edits: list[Any]) -> tuple[dict[str, str], list[Edit], list[Any]]:
+    """apply find/replace edits that are unambiguous: the file exists and `find` occurs
+    exactly once. returns (new files, applied, skipped); the input dict is not changed."""
     files = dict(files)
-    applied, skipped = [], []
+    applied: list[Edit] = []
+    skipped: list[Any] = []
     for e in edits:
         if not isinstance(e, dict):
             continue
         p, f, r = e.get("path"), e.get("find"), e.get("replace")
         if p in files and isinstance(f, str) and isinstance(r, str) and f and files[p].count(f) == 1:
             files[p] = files[p].replace(f, r)
-            applied.append(e)
+            applied.append(cast(Edit, e))
         else:
             skipped.append(e)
     return files, applied, skipped
 
 
 def _slug(text: str) -> str:
+    """filesystem-safe package name: first 40 chars of the task + a timestamp."""
     return (re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "task") + time.strftime("-%Y%m%d-%H%M%S")
 
 
-def build_report(gen: GenResult, review: dict, final_checks: dict, verify: list, budget: Budget) -> str:
+def build_report(gen: GenResult, review: Review, final_checks: CheckReport, verify: list[VerifyResult],
+                 budget: Budget) -> str:
+    """REPORT.md: plan, redesigns, rubric votes, candidate history, tools, final checks,
+    review fixes, known issues, research notes and sources."""
     d, best = gen.design, gen.best
     L = [f"# Report\n\n**Task:** {d.task}\n",
          f"**Domain:** {d.profile.name}  |  **Final score:** {best.score if best else 0}/100 "
@@ -91,7 +116,9 @@ def build_report(gen: GenResult, review: dict, final_checks: dict, verify: list,
     return "\n".join(L)
 
 
-def package(files: dict, report: str, fmt: str, out_dir: str, name: str) -> str:
+def package(files: dict[str, str], report: str, fmt: str, out_dir: str, name: str) -> str:
+    """write files + REPORT.md as "folder", "md" (one markdown file) or "zip" (default,
+    and the fallback for unknown formats). returns the path written."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     fmt = (fmt or "zip").lower().lstrip(".")
@@ -103,11 +130,11 @@ def package(files: dict, report: str, fmt: str, out_dir: str, name: str) -> str:
         return str(root)
     if fmt in ("md", "markdown"):
         path = out / f"{name}.md"
-        body = [report, "\n---\n# Files\n"]
+        parts = [report, "\n---\n# Files\n"]
         for p, txt in files.items():
             ext = p.rsplit(".", 1)[-1] if "." in p else ""
-            body.append(f"## {p}\n```{ext}\n{txt.rstrip()}\n```\n")
-        path.write_text("\n".join(body))
+            parts.append(f"## {p}\n```{ext}\n{txt.rstrip()}\n```\n")
+        path.write_text("\n".join(parts))
         return str(path)
     path = out / f"{name}.zip"  # zip is the default and the fallback for unknown formats
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -118,10 +145,14 @@ def package(files: dict, report: str, fmt: str, out_dir: str, name: str) -> str:
 
 
 def run_finalize(gen: GenResult, llm: LLM, cfg: Config, budget: Budget, output_format: str = "zip",
-                 out_dir: str = "agent_output", emit: Emit = noop_emit) -> tuple[str, dict]:
+                 out_dir: str = "agent_output", emit: Emit = noop_emit) -> tuple[str, dict[str, str]]:
+    """stage 3. the fix pass is kept only if it lowers the error count. returns
+    (package path, final files)."""
     d = gen.design
     files = dict(gen.best.files) if gen.best else {}
-    review = {"applied": [], "unfixable": []}
+    review = Review(applied=[], unfixable=[])
+    checks: CheckReport
+    verify: list[VerifyResult]
 
     if files:
         # 1. free checks
@@ -136,7 +167,7 @@ def run_finalize(gen: GenResult, llm: LLM, cfg: Config, budget: Budget, output_f
         r = extract_json(llm.complete(budget, cfg.review_model, review_sys, prompt, 1500,
                                       json_mode=True, stage="review").text, {})
         files, applied, skipped = apply_edits(files, r.get("edits", []) or [])
-        review = {"applied": applied, "unfixable": [str(x) for x in r.get("unfixable", []) or []]}
+        review = Review(applied=applied, unfixable=[str(x) for x in r.get("unfixable", []) or []])
         emit("finalize", f"review: {len(applied)} fixes applied, {len(skipped)} skipped")
 
         # 3. targeted fix pass only if real errors remain

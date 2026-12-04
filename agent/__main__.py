@@ -8,9 +8,12 @@ import argparse
 import os
 
 from . import Agent, Config, FakeLLM, OpenAICompatLLM
+from .core import LLM
+from .tools import Approve
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
+    """parse args, build the Agent, print progress lines and the final message."""
     ap = argparse.ArgumentParser(prog="agent")
     ap.add_argument("task", nargs="?")
     ap.add_argument("--domain", help="profile name(s), e.g. digital-hardware or embedded-iot+software "
@@ -29,7 +32,7 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("AGENT_API_KEY", ""))
     ap.add_argument("--model", help="one model for every stage")
     ap.add_argument("--small-model", help="model for research/grading/review")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.list_domains:
         from .domains import load_profiles
         for n, p in sorted(load_profiles().items()):
@@ -49,8 +52,9 @@ def main():
     elif a.small_model:
         cfg.research_model = cfg.grader_model = cfg.review_model = a.small_model
 
-    llm = FakeLLM() if a.offline else (OpenAICompatLLM(a.base_url, a.api_key) if a.base_url else None)
-    approve = (lambda d: input(f"  allow: {d} ? [y/N] ").strip().lower() == "y") if a.ask else None
+    llm: LLM | None = FakeLLM() if a.offline else (OpenAICompatLLM(a.base_url, a.api_key) if a.base_url else None)
+    approve: Approve | None = (
+        (lambda d: input(f"  allow: {d} ? [y/N] ").strip().lower() == "y") if a.ask else None)
     if a.offline:
         cfg.web_results = 0
 

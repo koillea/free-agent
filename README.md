@@ -101,6 +101,21 @@ res.to_dict()                     # json-friendly, for web backends
 
 The same code works in Streamlit, Gradio, FastAPI, a Discord/Slack bot or a terminal.
 
+### Swapping the model, web search or tool installer
+
+Each of the three parts that touch the outside world is a small protocol, so you can replace
+one without touching the pipeline:
+
+```python
+from agent import Agent
+
+agent = Agent(llm=my_llm,              # anything with .complete(...)  (agent.LLM)
+              searcher=my_searcher,    # .search(query, n) and .fetch(url)  (agent.WebSearcher)
+              installer=my_installer)  # .ensure(items, approve, emit)  (agent.ToolInstaller)
+```
+
+See [`docs/DESIGN.md`](docs/DESIGN.md#seams) for the contracts.
+
 ## Majority-vote grading
 
 A single grader call is noisy, especially with small local models: the same candidate can score 60 one time and 75 the next. So each candidate is graded `grader_votes` times (default 3), and each vote is made different on purpose:
@@ -193,6 +208,8 @@ All settings are in `Config` (`agent/core.py`). The main ones:
 | `num_ctx` | `16384` | Context window per call; raise it for big inputs if you have the RAM |
 | `think` | `False` | Qwen3 thinking mode (slower, more tokens) |
 
+Why these defaults, and when to change them: [`docs/DESIGN.md`](docs/DESIGN.md).
+
 ## Project layout
 
 ```
@@ -207,16 +224,31 @@ agent/
 ├── domains.py           domain profiles: load, detect, merge, apply
 ├── domain_profiles.json built-in domain profiles
 ├── core.py              config, budget, LLM adapters, parsing, static checks
+├── contracts.py         typed shapes passed between stages (rubric, sources, verify results)
 ├── __main__.py          CLI
 └── PIPELINE.md          full pipeline reference
+docs/DESIGN.md           why the defaults are what they are; trust model; seams
+tests/                   pytest suite, fully offline (fake model, no network, no installs)
 ```
+
+## Development
+
+```bash
+pip install -e ".[dev]"        # pytest, mypy, ruff (the agent itself stays stdlib only)
+python -m pytest               # ~200 tests, about 2 seconds, no network
+mypy                           # strict
+ruff check agent tests
+```
+
+CI (`.github/workflows/ci.yml`) runs all three on every push and pull request, on Python
+3.10-3.13 (plus macOS and Windows on 3.12), and finishes with an `--offline` smoke run.
 
 ## Safety
 
 - Every download and install goes through `approve()`. The default approves everything; use `--ask` or a UI callback to confirm each one.
-- Model-written tool specs can only download from GitHub, PyPI or npm, and can't run setup commands.
+- Model-written tool specs can only download from GitHub, PyPI or npm, and can't run setup commands. Their `check` may only be a version-style probe (`<program it provides> --flag`) and their import probe a plain module name.
 - Archives are checked for path traversal before extracting.
-- Verify commands run in a temp folder with a timeout and no shell, and only allow-listed programs (or ones an installed tool provides) can run.
+- Verify commands run in a temp folder with a timeout and no shell, and only allow-listed programs (or ones an installed tool provides) can run. They still run model-written code with your user's permissions, so use a container or VM if that matters.
 - System installs use `sudo -n`, so they never hang waiting for a password. If they fail, the report shows the exact command to run yourself.
 
 ## Limitations
@@ -229,7 +261,7 @@ agent/
 - **Static checks are basic.** Python and JSON get a real parse; other languages get a bracket-balance check. Add verify commands for anything serious.
 - **Web search quality depends on the free sources.** It uses `ddgs` (auto-installed), falling back to Wikipedia and arXiv.
 - **Windows:** OSS CAD Suite's Windows download may not extract automatically; WSL is the smoother route for HDL toolchains.
-- **No automated test suite yet.** The pipeline has been tested with the offline stand-in model and the tool installs/sandbox for real, but not yet end to end against real models.
+- **Tests use a stand-in model.** The pytest suite covers the pipeline logic offline; it has not been run end to end against real models in CI.
 
 ## License
 
